@@ -64,15 +64,26 @@ def _body_speed(model: mujoco.MjModel, data: mujoco.MjData, name: str) -> float:
     return float(np.linalg.norm(data.cvel[bid][3:6]))
 
 
-def _gripper_pos(data: mujoco.MjData) -> np.ndarray:
-    """Return the current gripper (mocap) position."""
-    return data.mocap_pos[0].copy()
+def _gripper_pos(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
+    """Return the current Panda TCP ``ee_site`` position (with mocap fallback)."""
+    sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "ee_site")
+    if sid >= 0:
+        return data.site_xpos[sid].copy()
+    if getattr(model, "nmocap", 0) > 0:
+        return data.mocap_pos[0].copy()
+    bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "hand")
+    if bid >= 0:
+        return data.xpos[bid].copy()
+    return np.zeros(3, dtype=np.float64)
 
 
 def _finger_aperture(model: mujoco.MjModel, data: mujoco.MjData) -> float:
     """Inner gap between left and right finger pads (0.0 = flush closed, ~0.08 = fully open)."""
-    jl = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint_L")
-    jr = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint_R")
+    jl = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint1")
+    jr = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint2")
+    if jl < 0 or jr < 0:
+        jl = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint_L")
+        jr = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint_R")
     return float(
         data.qpos[model.jnt_qposadr[jl]] + data.qpos[model.jnt_qposadr[jr]]
     )
@@ -106,7 +117,7 @@ def _pick_and_place_reward(
     raw_target = _get(task, "target_position", None)
     target = np.array(raw_target if raw_target is not None else (-0.15, 0.1, 0.035), dtype=np.float64)
 
-    grip = _gripper_pos(data)
+    grip = _gripper_pos(model, data)
     obj = _body_pos(model, data, obj_id)
     aperture = _finger_aperture(model, data)
 
@@ -159,7 +170,7 @@ def _push_to_target_reward(
     raw_target = _get(task, "target_position", None)
     target = np.array(raw_target if raw_target is not None else (-0.15, 0.1, 0.04), dtype=np.float64)
 
-    grip = _gripper_pos(data)
+    grip = _gripper_pos(model, data)
     obj = _body_pos(model, data, obj_id)
 
     d_reach = float(np.linalg.norm(grip[:2] - obj[:2]))
@@ -203,7 +214,7 @@ def _articulate_joint_reward(
     obj_id = _get(task, "manipulated_object_id", "")
     target_delta = _get(task, "target_joint_delta", None) or 0.10
 
-    grip = _gripper_pos(data)
+    grip = _gripper_pos(model, data)
     aperture = _finger_aperture(model, data)
 
     joint_name = f"{obj_id}_joint"
@@ -289,7 +300,7 @@ def _multi_stack_reward(
     hz_1 = _node_half_height(obj_map[id_1]) if id_1 in obj_map else 0.02
     hz_2 = _node_half_height(obj_map[id_2]) if id_2 in obj_map else 0.02
 
-    grip = _gripper_pos(data)
+    grip = _gripper_pos(model, data)
     aperture = _finger_aperture(model, data)
 
     target_1_on_0 = np.array([pos_0[0], pos_0[1], pos_0[2] + hz_0 + hz_1], dtype=np.float64)
@@ -311,7 +322,6 @@ def _multi_stack_reward(
     )
 
     if not stage1_stacked:
-        # Stage 1: Reach, grasp, lift, and place obj_1 onto base obj_0 (per-step in [0, 1])
         d_reach = float(np.linalg.norm(grip - pos_1))
         reach_reward = _tanh_reward(d_reach, scale=4.0)
         grasp_bonus = 1.0 if (d_reach < 0.065 and aperture < 0.060) else 0.0
@@ -320,7 +330,6 @@ def _multi_stack_reward(
         reward = 0.25 * reach_reward + 0.15 * grasp_bonus + 0.10 * lift_reward + 0.50 * place_reward
         d_goal = d_place_1
     else:
-        # Stage 2: Stage 1 subgoal active (+1.0 base); now stack obj_2 onto obj_1 (per-step in [1, 2])
         d_reach = float(np.linalg.norm(grip - pos_2))
         reach_reward = _tanh_reward(d_reach, scale=4.0)
         grasp_bonus = 1.0 if (d_reach < 0.065 and aperture < 0.060) else 0.0

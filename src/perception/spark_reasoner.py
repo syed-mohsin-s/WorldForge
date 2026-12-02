@@ -257,10 +257,16 @@ class MuseSparkReasoner:
         raw_trace = full_reasoning.strip() or full_content.strip()
         summary_header = local_sg.task.description
         if local_sg.task.task_type == "multi_stack":
-            extents_summary = [
-                f"{o.id} ({o.size[0]*200:.1f}x{o.size[1]*200:.1f}x{o.size[2]*200:.1f}cm, mat={o.material})"
-                for o in local_sg.objects
-            ]
+            def _fmt_obj(o: ObjectNode) -> str:
+                if o.primitive == "box":
+                    dims = f"{o.size[0]*200:.1f}x{o.size[1]*200:.1f}x{o.size[2]*200:.1f}cm"
+                elif o.primitive == "cylinder":
+                    dims = f"D{o.size[0]*200:.1f}x{o.size[1]*200:.1f}cm"
+                else:
+                    dims = f"D{o.size[0]*200:.1f}cm"
+                return f"{o.id} ({dims}, mat={o.material})"
+
+            extents_summary = [_fmt_obj(o) for o in local_sg.objects]
             summary_header = (
                 f"[Executive Summary] Calibrated Camera Pose: pos={local_sg.camera.pos}, lookat={local_sg.camera.lookat}. "
                 f"Detected Objects: {', '.join(extents_summary)}. "
@@ -355,7 +361,7 @@ class MuseSparkReasoner:
                     f"Analyzing 3D scene '{geom.scene_id}': grounded tabletop at z={geom.table_z:.3f}m. "
                     f"Classified task as '{inferred_task_type}' based on object kinematics. "
                     f"Assigned material priors from configs/materials.yaml: "
-                    f"{[(o.id, self._infer_material(o.label, o.id)) for o in geom.objects]}. "
+                    f"{[(o.id, self._infer_material(o.label, o.id, getattr(o, 'rgba', None))) for o in geom.objects]}. "
                     f"Synthesized {len(task_spec.waypoints)} oracle keyframes ensuring kinematic clearance and weld stability."
                 )
 
@@ -558,27 +564,32 @@ class MuseSparkReasoner:
         else:
             target_pos = (-0.15, 0.1, 0.04)
 
-        mx, my = manipulated.position[0], manipulated.position[1]
+        mx, my, mz = manipulated.position[0], manipulated.position[1], manipulated.position[2]
         tx, ty = target_pos[0], target_pos[1]
+        grasp_z = round(max(mz + 0.015, 0.055), 4)
 
         if obstacle:
             ox, oy = obstacle.position[0], obstacle.position[1]
-            clear_y1 = round(min(my - 0.03, oy - 0.13), 4)
-            clear_y2 = round(min(my, oy - 0.09), 4)
+            if oy >= my:
+                clear_y1 = round(min(my - 0.03, oy - 0.13), 4)
+                clear_y2 = round(min(my, oy - 0.09), 4)
+            else:
+                clear_y1 = round(max(my + 0.03, oy + 0.13), 4)
+                clear_y2 = round(max(my, oy + 0.09), 4)
             waypoints: list[tuple[float, float, float, float]] = [
                 (mx, my, 0.16, 1.0),
-                (mx, my, 0.055, 1.0),
-                (mx, my, 0.055, -1.0),
-                (round(ox + 0.02, 4), clear_y1, 0.055, -1.0),
-                (round(tx + 0.03, 4), clear_y2, 0.055, -1.0),
-                (tx, ty, 0.055, -1.0),
+                (mx, my, grasp_z, 1.0),
+                (mx, my, grasp_z, -1.0),
+                (round(ox + 0.02, 4), clear_y1, grasp_z, -1.0),
+                (round(tx + 0.03, 4), clear_y2, grasp_z, -1.0),
+                (tx, ty, grasp_z, -1.0),
             ]
         else:
             waypoints = [
                 (mx, my, 0.16, 1.0),
-                (mx, my, 0.055, 1.0),
-                (mx, my, 0.055, -1.0),
-                (tx, ty, 0.055, -1.0),
+                (mx, my, grasp_z, 1.0),
+                (mx, my, grasp_z, -1.0),
+                (tx, ty, grasp_z, -1.0),
             ]
 
         return TaskSpec(
@@ -600,23 +611,55 @@ class MuseSparkReasoner:
         if manipulated.joint_type == "hinge":
             target_delta = 1.40
             mx, my, mz = manipulated.position
+            if manipulated.parent_id:
+                parent_obj = next((o for o in geom.objects if o.id == manipulated.parent_id), None)
+                if parent_obj is not None:
+                    mx += parent_obj.position[0]
+                    my += parent_obj.position[1]
+                    mz += parent_obj.position[2]
+            safe_low_z = max(round(mz - 0.02, 3), round(geom.table_z + 0.035, 3))
             # Waypoints for folding a hinge/lid: reach top of lid, contact, push forward/down
             waypoints: list[tuple[float, float, float, float]] = [
-                (round(mx, 3), round(my - 0.05, 3), round(mz + 0.10, 3), 1.0),
-                (round(mx, 3), round(my, 3), round(mz + 0.04, 3), 1.0),
-                (round(mx, 3), round(my, 3), round(mz + 0.04, 3), -1.0),
-                (round(mx, 3), round(my + 0.06, 3), round(mz - 0.02, 3), -1.0),
-                (round(mx, 3), round(my + 0.06, 3), round(mz + 0.05, 3), 1.0),
+                (round(mx, 3), round(my - 0.05, 3), round(max(mz + 0.10, geom.table_z + 0.12), 3), 1.0),
+                (round(mx, 3), round(my, 3), round(max(mz + 0.04, geom.table_z + 0.06), 3), 1.0),
+                (round(mx, 3), round(my, 3), round(max(mz + 0.04, geom.table_z + 0.06), 3), -1.0),
+                (round(mx, 3), round(my + 0.06, 3), safe_low_z, -1.0),
+                (round(mx, 3), round(my + 0.06, 3), round(max(mz + 0.05, geom.table_z + 0.07), 3), 1.0),
             ]
             desc = prompt or f"Gradually fold the {manipulated.label} down onto the base."
         else:
             target_delta = 0.10
+            by_id = {o.id: o for o in geom.objects}
+            handle_obj = next(
+                (o for o in geom.objects if o.parent_id == manipulated.id and "handle" in o.label.lower()),
+                None,
+            )
+            anchor = handle_obj or manipulated
+            wx, wy, wz = anchor.position
+            curr_p = anchor.parent_id
+            visited = {anchor.id}
+            while curr_p and curr_p in by_id and curr_p not in visited:
+                visited.add(curr_p)
+                p_node = by_id[curr_p]
+                wx += p_node.position[0]
+                wy += p_node.position[1]
+                wz += p_node.position[2]
+                curr_p = p_node.parent_id
+
+            ax = np.array(manipulated.joint_axis, dtype=np.float64)
+            ax_norm = float(np.linalg.norm(ax))
+            ax = ax / max(ax_norm, 1e-8)
+            pull_dist = target_delta + 0.01
+            grasp_z = round(max(wz + 0.024, geom.table_z + 0.045), 4)
+            approach_xy = (round(wx + ax[0] * 0.025, 4), round(wy + ax[1] * 0.025, 4))
+            pull_x = round(wx + ax[0] * pull_dist, 4)
+            pull_y = round(wy + ax[1] * pull_dist, 4)
             waypoints = [
-                (0.0, -0.15, 0.22, 1.0),
-                (0.0, -0.125, 0.105, 1.0),
-                (0.0, -0.125, 0.105, -1.0),
-                (0.0, -0.235, 0.105, -1.0),
-                (0.0, -0.235, 0.105, 1.0),
+                (approach_xy[0], approach_xy[1], round(grasp_z + 0.115, 4), 1.0),
+                (round(wx, 4), round(wy, 4), grasp_z, 1.0),
+                (round(wx, 4), round(wy, 4), grasp_z, -1.0),
+                (pull_x, pull_y, grasp_z, -1.0),
+                (pull_x, pull_y, grasp_z, 1.0),
             ]
             desc = prompt or f"Grasp and pull open the {manipulated.label} by 10cm."
 
@@ -637,8 +680,8 @@ class MuseSparkReasoner:
         rgba: tuple[float, float, float, float] | None = None,
     ) -> str:
         text = f"{label} {object_id}".lower()
-        if rgba is not None and abs(rgba[0] - 0.52) < 0.05 and abs(rgba[1] - 0.50) < 0.05:
-            return "metal" 
+        if rgba is not None and abs(rgba[0] - 0.52) < 0.05 and abs(rgba[1] - 0.50) < 0.05 and abs(rgba[2] - 0.48) < 0.06:
+            return "metal"
         if any(k in text for k in ("wood", "wooden", "coaster", "cabinet", "drawer", "base_block")):
             return "wood"
         if any(k in text for k in ("metal", "steel", "handle", "iron", "obstacle", "gray", "grey", "silver")):
@@ -701,6 +744,13 @@ class MuseSparkReasoner:
                 content = data["choices"][0].get("message", {}).get("content", "")
                 j0, j1 = content.find("{"), content.rfind("}")
                 if j0 != -1 and j1 != -1:
-                    return SceneGraph.model_validate(json.loads(content[j0 : j1 + 1]))
+                    parsed_sg = SceneGraph.model_validate(json.loads(content[j0 : j1 + 1]))
+                    if local_sg.task.task_type == "multi_stack":
+                        parsed_mats = {o.id: o.material for o in parsed_sg.objects if o.material in self._materials}
+                        for obj in local_sg.objects:
+                            if obj.id in parsed_mats:
+                                obj.material = parsed_mats[obj.id]
+                        return local_sg
+                    return parsed_sg
                 return local_sg
             return SceneGraph.model_validate(data)

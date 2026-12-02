@@ -18,10 +18,14 @@ htmlcov/
 *.log
 MUJOCO_LOG.TXT
 outputs/
-
+graphify-out/
+goldfish_review_report.md
 # Environment Variables & Secrets
 .env
 *.env.local
+assets/
+
+compiler/assets/franka_panda/assets
 
 # Frontend Bundles
 frontend/node_modules/

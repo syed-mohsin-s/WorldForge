@@ -148,12 +148,28 @@ class TestSAMTracker:
         assert lifted.objects[0].id == "red_cube"
 
     def test_sam31_tier1_failure_does_not_lie_about_provider(self) -> None:
-        """When META_API_KEY is set but the HTTP call fails, provider badge must reflect offline fallback."""
-        tracker = SAM31Tracker(api_key="test_meta_key", endpoint_url=None, local_hf=False)
+        """When META_API_KEY + META_SAM_API_URL are set and HTTP fails, provider badge reflects offline fallback."""
+        tracker = SAM31Tracker(
+            api_key="test_meta_key",
+            api_url="https://mock-meta.example/sam",
+            endpoint_url=None,
+            local_hf=False,
+        )
         img = np.zeros((480, 640, 3), dtype=np.uint8)
         img[180:260, 240:320] = [220, 40, 40]
         with patch("httpx.Client.post", side_effect=RuntimeError("API unreachable")):
             res = tracker.segment_image(img, text_prompts=["red plastic cube"], object_ids=["red_cube"])
+        assert res.sam_provider_used == "opencv-hsv (offline)"
+
+    def test_sam31_tier1_skipped_without_api_url(self) -> None:
+        """Setting META_API_KEY without META_SAM_API_URL must not issue Tier 1 HTTP calls."""
+        tracker = SAM31Tracker(api_key="test_meta_key", api_url="", endpoint_url="", local_hf=False)
+        assert not tracker.has_configured_backend()
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        img[180:260, 240:320] = [220, 40, 40]
+        with patch("httpx.Client.post") as mock_post:
+            res = tracker.segment_image(img, text_prompts=["red plastic cube"], object_ids=["red_cube"])
+        mock_post.assert_not_called()
         assert res.sam_provider_used == "opencv-hsv (offline)"
 
 
@@ -226,6 +242,44 @@ class TestJointAxisEstimation:
         cos_sim = abs(float(np.dot(axis, target_axis)))
         assert cos_sim > 0.85
         env.close()
+
+    def test_svd_recovers_arbitrary_drawer_axis(self) -> None:
+        """Verify _infer_joint_from_trajectory actually runs SVD for moving drawers rather than hardcoding (0,-1,0)."""
+        from src.perception.lift_3d import _infer_joint_from_trajectory
+
+        traj_x = [(0.02 * i, 0.0, 0.08) for i in range(8)]
+        jtype, axis, jrange, is_prior = _infer_joint_from_trajectory("wooden drawer panel", traj_x)
+        assert jtype == "slide"
+        assert is_prior is False
+        assert abs(axis[0] - 1.0) < 0.05 and abs(axis[1]) < 0.05
+        assert jrange is not None and jrange[1] >= 0.15
+
+    def test_closeup_lifting_enforces_jaw_span_and_xy_clearance(self) -> None:
+        """Close-up VLM fallback lifting clamps half-width <= 0.036m and keeps >=9cm XY clearance."""
+        from src.schema.scene_graph import CameraSpec
+
+        tracks = []
+        for idx, (x0, x1) in enumerate([(80, 230), (140, 290), (420, 560)]):
+            m = np.zeros((480, 640), dtype=bool)
+            m[160:280, x0:x1] = True
+            tracks.append(
+                ObjectMaskTrack(
+                    object_id=f"obj_{idx}",
+                    label=f"block_{idx}",
+                    frame0_mask=m,
+                    frame0_eroded_mask=m,
+                    bbox_2d=(x0, 160, x1, 280),
+                    centroids_2d=[((x0 + x1) / 2.0, 220.0)],
+                )
+            )
+        res = SamTrackingResult(scene_id="closeup_test", resolution=(640, 480), num_frames=1, tracks=tracks)
+        cam = CameraSpec(pos=(0.6, -0.6, 0.8), lookat=(0.0, 0.0, 0.05))
+        lifted = lift_scene_to_3d(res, cam, frame0_rgb=np.zeros((480, 640, 3), dtype=np.uint8), mode="vlm_fallback")
+        assert all(o.size[0] <= 0.036 for o in lifted.objects)
+        for i in range(len(lifted.objects)):
+            for j in range(i + 1, len(lifted.objects)):
+                p0, p1 = lifted.objects[i].position, lifted.objects[j].position
+                assert float(np.hypot(p0[0] - p1[0], p0[1] - p1[1])) >= 0.088
 
 
 class TestEndToEndPerception:

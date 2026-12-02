@@ -10,14 +10,15 @@ Provides REST and Server-Sent Event (SSE) endpoints for:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 import io
 import json
 import logging
 import os
 import re
-import shutil
 import threading
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Literal
@@ -33,7 +34,7 @@ import mujoco
 import numpy as np
 from src.compiler.base_env import WorldForgeEnv
 from src.compiler.generated_reward import compute_reward
-from src.compiler.mjcf_builder import SceneCompiler
+from src.compiler.mjcf_builder import SceneCompiler, get_panda_assets_dir
 from src.pipeline import (
     OUTPUTS_ROOT,
     SCENES_DIR,
@@ -62,6 +63,7 @@ def ensure_preview_assets() -> None:
             not (out_dir / "frame0_masks.png").exists()
             or not (out_dir / "diff_overlay.png").exists()
             or not (out_dir / "oracle_rollout.mp4").exists()
+            or not (out_dir / "rollout.mp4").exists()
         ):
             try:
                 from scripts.generate_previews import generate_scene_previews
@@ -119,7 +121,17 @@ OUTPUTS_ROOT.mkdir(parents=True, exist_ok=True)
 app.mount("/outputs", StaticFiles(directory=str(OUTPUTS_ROOT)), name="outputs")
 
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+FRONTEND_PUBLIC = Path(__file__).resolve().parents[2] / "frontend" / "public"
 FRONTEND_ASSETS = FRONTEND_DIST / "assets"
+
+# Serve /assets/franka_panda even if frontend/dist hasn't been rebuilt after asset generation
+_panda_dist_dir = FRONTEND_ASSETS / "franka_panda"
+_panda_pub_dir = FRONTEND_PUBLIC / "assets" / "franka_panda"
+if _panda_dist_dir.is_dir():
+    app.mount("/assets/franka_panda", StaticFiles(directory=str(_panda_dist_dir)), name="franka-panda-assets")
+elif _panda_pub_dir.is_dir():
+    app.mount("/assets/franka_panda", StaticFiles(directory=str(_panda_pub_dir)), name="franka-panda-assets")
+
 if FRONTEND_ASSETS.is_dir():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_ASSETS)), name="frontend-assets")
 
@@ -144,7 +156,7 @@ class SimActionRequest(BaseModel):
     session_id: str = Field(default="default", max_length=64, description="Client session identifier")
     action: tuple[float, float, float, float] = Field(
         default=(0.0, 0.0, 0.0, 1.0),
-        description="4-DoF [dx, dy, dz, grip_cmd] action executed by MuJoCo 3.17 mocap weld",
+        description="4-DoF [dx, dy, dz, grip_cmd] action executed by MuJoCo 3.17 Franka Panda DLS IK",
     )
 
 
@@ -154,7 +166,39 @@ class SimResetRequest(BaseModel):
     session_id: str = Field(default="default", max_length=64, description="Client session identifier")
 
 
-active_sim_sessions: dict[str, dict[str, Any]] = {}
+_SAFE_SESSION_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_MAX_SIM_SESSIONS = 32
+_sessions_lock = threading.Lock()
+_session_locks: dict[str, threading.Lock] = {}
+active_sim_sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+
+def _sanitize_session_id(session_id: str) -> str:
+    clean = (session_id or "default").strip() or "default"
+    if not _SAFE_SESSION_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+    return clean
+
+
+def _get_session_lock(sess_key: str) -> threading.Lock:
+    with _sessions_lock:
+        lock = _session_locks.get(sess_key)
+        if lock is None:
+            lock = threading.Lock()
+            _session_locks[sess_key] = lock
+        return lock
+
+
+def _close_evicted_sessions(evicted: list[tuple[str, dict[str, Any]]]) -> None:
+    for ev_key, ev_sess in evicted:
+        ev_lock = _get_session_lock(ev_key)
+        with ev_lock:
+            env = ev_sess.get("env")
+            if env is not None:
+                try:
+                    env.close()
+                except Exception:
+                    pass
 
 
 def _resolve_safe_scene_path(scene_id: str, fallback_to_default: bool = False) -> tuple[str, Path]:
@@ -171,10 +215,15 @@ def _resolve_safe_scene_path(scene_id: str, fallback_to_default: bool = False) -
 
     if not target.exists():
         for p in sorted(SCENES_DIR.glob("*.json")):
-            if clean_id in p.stem or p.stem in clean_id:
-                target = p.resolve()
-                clean_id = p.stem
-                break
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("scene_id") == clean_id:
+                    target = p.resolve()
+                    clean_id = p.stem
+                    break
+            except Exception:
+                continue
 
     if not target.exists():
         if fallback_to_default:
@@ -206,8 +255,23 @@ def _extract_sim_state(
     step: int,
     grip_cmd: float = 1.0,
 ) -> dict[str, Any]:
-    """Extract ground-truth MuJoCo 3.17 physics state, body positions, aperture, and rewards."""
-    grip_pos = env.data.mocap_pos[0].tolist()
+    """Extract ground-truth MuJoCo 3.17 physics state, Panda transforms, aperture, and rewards."""
+    if hasattr(env, "get_ee_pos"):
+        grip_pos = [float(v) for v in env.get_ee_pos()]
+    elif env.model.nmocap > 0:
+        grip_pos = env.data.mocap_pos[0].tolist()
+    else:
+        grip_pos = [0.0, 0.0, float(sg.table_z + 0.25)]
+
+    mocap_target: list[float] | None = None
+    ik_error = 0.0
+    if hasattr(env, "_ee_target"):
+        target_vec = np.asarray(env._ee_target, dtype=np.float64)
+        mocap_target = [float(v) for v in target_vec]
+        ik_error = float(np.linalg.norm(target_vec - np.asarray(grip_pos, dtype=np.float64)))
+    elif env.model.nmocap > 0:
+        mocap_target = env.data.mocap_pos[0].tolist()
+
     obj_pos: dict[str, list[float]] = {}
     obj_quat: dict[str, list[float]] = {}
 
@@ -220,11 +284,23 @@ def _extract_sim_state(
             obj_pos[obj.id] = list(obj.position)
             obj_quat[obj.id] = list(obj.quaternion)
 
-    aperture = 0.04
+    aperture = 0.08
     try:
-        lf_id = env.model.body("finger_L").id
-        rf_id = env.model.body("finger_R").id
-        aperture = float(np.linalg.norm(env.data.xpos[lf_id] - env.data.xpos[rf_id]))
+        j1 = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint1")
+        j2 = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint2")
+        if j1 >= 0 and j2 >= 0:
+            aperture = float(
+                env.data.qpos[env.model.jnt_qposadr[j1]]
+                + env.data.qpos[env.model.jnt_qposadr[j2]]
+            )
+        else:
+            jl = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint_L")
+            jr = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint_R")
+            if jl >= 0 and jr >= 0:
+                aperture = float(
+                    env.data.qpos[env.model.jnt_qposadr[jl]]
+                    + env.data.qpos[env.model.jnt_qposadr[jr]]
+                )
     except Exception:
         pass
 
@@ -237,7 +313,7 @@ def _extract_sim_state(
     place_reward = float(r_info.get("place_reward", 0.0))
     reach_reward = float(r_info.get("reach_reward", 0.0))
 
-    return {
+    state: dict[str, Any] = {
         "step": step,
         "gripperPos": grip_pos,
         "gripperCmd": float(grip_cmd),
@@ -259,6 +335,14 @@ def _extract_sim_state(
             "terminalBonus": 10.0 if term else 0.0,
         },
     }
+    if mocap_target is not None:
+        state["mocapTargetPos"] = mocap_target
+        state["ikError"] = round(ik_error, 5)
+    if hasattr(env, "get_arm_joint_angles"):
+        state["armJointAngles"] = env.get_arm_joint_angles()
+    if hasattr(env, "get_arm_transforms"):
+        state["armTransforms"] = env.get_arm_transforms()
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -366,15 +450,14 @@ def get_scene_preview(scene_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/scenes/{scene_id}")
-def get_scene(scene_id: str) -> dict[str, Any]:
-    """Retrieve full SceneGraph JSON for a given scene ID or file ID."""
+def get_scene(scene_id: str, reconstructed: bool = Query(False)) -> dict[str, Any]:
+    """Retrieve full SceneGraph JSON for a given scene ID or file ID (read-only)."""
     clean_id, target = _resolve_safe_scene_path(scene_id, fallback_to_default=False)
-    recon_path = (OUTPUTS_ROOT / clean_id / "reconstructed_scene.json").resolve()
-    if recon_path.exists():
-        try:
-            recon_path.unlink()
-        except OSError:
-            pass
+    if reconstructed:
+        recon_path = (OUTPUTS_ROOT / clean_id / "reconstructed_scene.json").resolve()
+        if recon_path.exists():
+            with open(recon_path, "r", encoding="utf-8") as f:
+                return json.load(f)
 
     with open(target, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -389,79 +472,132 @@ def get_scene(scene_id: str) -> dict[str, Any]:
 def sim_reset(req: SimResetRequest) -> dict[str, Any]:
     """Reset the live MuJoCo 3.17 simulation environment and return ground-truth state."""
     clean_id, _ = _resolve_safe_scene_path(req.scene_id, fallback_to_default=True)
-    sess_key = f"{req.session_id}:{clean_id}"
-    sg = _load_scene_graph(clean_id)
-    prev = active_sim_sessions.get(sess_key)
-    lock = prev["lock"] if (prev and "lock" in prev) else threading.Lock()
+    clean_sess = _sanitize_session_id(req.session_id)
+    sess_key = f"{clean_sess}:{clean_id}"
+    lock = _get_session_lock(sess_key)
+
+    evicted: list[tuple[str, dict[str, Any]]] = []
+    prev_env = None
     with lock:
-        if prev and "env" in prev:
-            try:
-                prev["env"].close()
-            except Exception:
-                pass
-        if len(active_sim_sessions) >= 32 and sess_key not in active_sim_sessions:
-            oldest_key = next(iter(active_sim_sessions))
-            old_sess = active_sim_sessions.pop(oldest_key, None)
-            if old_sess and "env" in old_sess:
-                try:
-                    old_sess["env"].close()
-                except Exception:
-                    pass
+        sg = _load_scene_graph(clean_id)
         env = WorldForgeEnv(sg)
         env.reset(seed=42)
         ctrl = OracleController(sg.task.waypoints)
-        active_sim_sessions[sess_key] = {
-            "env": env,
-            "sg": sg,
-            "ctrl": ctrl,
-            "step": 0,
-            "grip_cmd": 1.0,
-            "lock": lock,
-        }
-        return _extract_sim_state(env, sg, step=0, grip_cmd=1.0)
+        with _sessions_lock:
+            prev = active_sim_sessions.pop(sess_key, None)
+            if prev is not None:
+                prev_env = prev.get("env")
+            active_sim_sessions[sess_key] = {
+                "env": env,
+                "sg": sg,
+                "ctrl": ctrl,
+                "step": 0,
+                "grip_cmd": 1.0,
+            }
+            active_sim_sessions.move_to_end(sess_key)
+            while len(active_sim_sessions) > _MAX_SIM_SESSIONS:
+                evicted.append(active_sim_sessions.popitem(last=False))
+        state = _extract_sim_state(env, sg, step=0, grip_cmd=1.0)
+
+    if prev_env is not None:
+        try:
+            prev_env.close()
+        except Exception:
+            pass
+    if evicted:
+        _close_evicted_sessions(evicted)
+    return state
 
 
 @app.post("/api/sim/step")
 def sim_step(req: SimActionRequest) -> dict[str, Any]:
     """Execute a single real physics step in MuJoCo 3.17 with the given 4-DoF action."""
     clean_id, _ = _resolve_safe_scene_path(req.scene_id, fallback_to_default=True)
-    sess_key = f"{req.session_id}:{clean_id}"
-    if sess_key not in active_sim_sessions:
-        sim_reset(SimResetRequest(scene_id=clean_id, session_id=req.session_id))
+    clean_sess = _sanitize_session_id(req.session_id)
+    sess_key = f"{clean_sess}:{clean_id}"
+    lock = _get_session_lock(sess_key)
 
-    session = active_sim_sessions[sess_key]
-    with session["lock"]:
-        env: WorldForgeEnv = session["env"]
-        sg: SceneGraph = session["sg"]
+    evicted: list[tuple[str, dict[str, Any]]] = []
+    with lock:
+        with _sessions_lock:
+            session = active_sim_sessions.get(sess_key)
+            if session is not None:
+                active_sim_sessions.move_to_end(sess_key)
+        if session is None:
+            sg = _load_scene_graph(clean_id)
+            env = WorldForgeEnv(sg)
+            env.reset(seed=42)
+            ctrl = OracleController(sg.task.waypoints)
+            session = {
+                "env": env,
+                "sg": sg,
+                "ctrl": ctrl,
+                "step": 0,
+                "grip_cmd": 1.0,
+            }
+            with _sessions_lock:
+                active_sim_sessions[sess_key] = session
+                active_sim_sessions.move_to_end(sess_key)
+                while len(active_sim_sessions) > _MAX_SIM_SESSIONS:
+                    evicted.append(active_sim_sessions.popitem(last=False))
 
+        env = session["env"]
+        sg = session["sg"]
         action_arr = np.array(req.action, dtype=np.float32)
-        obs, r, term, trunc, info = env.step(action_arr)
+        env.step(action_arr)
         session["step"] += 1
         session["grip_cmd"] = float(req.action[3])
+        state = _extract_sim_state(env, sg, step=session["step"], grip_cmd=session["grip_cmd"])
 
-        return _extract_sim_state(env, sg, step=session["step"], grip_cmd=session["grip_cmd"])
+    if evicted:
+        _close_evicted_sessions(evicted)
+    return state
 
 
 @app.post("/api/sim/oracle-step")
 def sim_oracle_step(req: SimResetRequest) -> dict[str, Any]:
     """Step the deterministic Waypoint Oracle controller inside MuJoCo 3.17."""
     clean_id, _ = _resolve_safe_scene_path(req.scene_id, fallback_to_default=True)
-    sess_key = f"{req.session_id}:{clean_id}"
-    if sess_key not in active_sim_sessions:
-        sim_reset(SimResetRequest(scene_id=clean_id, session_id=req.session_id))
+    clean_sess = _sanitize_session_id(req.session_id)
+    sess_key = f"{clean_sess}:{clean_id}"
+    lock = _get_session_lock(sess_key)
 
-    session = active_sim_sessions[sess_key]
-    with session["lock"]:
-        env: WorldForgeEnv = session["env"]
-        sg: SceneGraph = session["sg"]
-        ctrl: OracleController = session["ctrl"]
+    evicted: list[tuple[str, dict[str, Any]]] = []
+    with lock:
+        with _sessions_lock:
+            session = active_sim_sessions.get(sess_key)
+            if session is not None:
+                active_sim_sessions.move_to_end(sess_key)
+        if session is None:
+            sg = _load_scene_graph(clean_id)
+            env = WorldForgeEnv(sg)
+            env.reset(seed=42)
+            ctrl = OracleController(sg.task.waypoints)
+            session = {
+                "env": env,
+                "sg": sg,
+                "ctrl": ctrl,
+                "step": 0,
+                "grip_cmd": 1.0,
+            }
+            with _sessions_lock:
+                active_sim_sessions[sess_key] = session
+                active_sim_sessions.move_to_end(sess_key)
+                while len(active_sim_sessions) > _MAX_SIM_SESSIONS:
+                    evicted.append(active_sim_sessions.popitem(last=False))
 
+        env = session["env"]
+        sg = session["sg"]
+        ctrl = session["ctrl"]
         action = ctrl.get_action(env)
-        obs, r, term, trunc, info = env.step(action)
+        env.step(action)
         session["step"] += 1
         session["grip_cmd"] = float(action[3])
+        state = _extract_sim_state(env, sg, step=session["step"], grip_cmd=session["grip_cmd"])
 
-        return _extract_sim_state(env, sg, step=session["step"], grip_cmd=session["grip_cmd"])
+    if evicted:
+        _close_evicted_sessions(evicted)
+    return state
 
 
 @app.get("/api/sim/trajectory")
@@ -583,29 +719,39 @@ def stream_pipeline_post(req: RunRequest):
 
 @app.get("/api/export/{scene_id}")
 def export_gym_package(scene_id: str) -> Response:
-    """Export a self-contained Gymnasium + MuJoCo 3.17 environment ZIP package."""
+    """Export a self-contained Gymnasium + MuJoCo 3.17 Franka Panda environment ZIP package."""
     clean_id, _ = _resolve_safe_scene_path(scene_id, fallback_to_default=False)
     sg = _load_scene_graph(clean_id, fallback_to_default=False)
     out_dir = (OUTPUTS_ROOT / clean_id).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Always compile fresh MJCF XML matching the exported SceneGraph
-    mjcf_xml = SceneCompiler(sg).compile()
-    (out_dir / "environment.xml").write_text(mjcf_xml, encoding="utf-8")
+    # Compile MJCF XML with relative meshdir="assets" for standalone ZIP portability
+    mjcf_xml = SceneCompiler(sg, panda_meshdir="assets").compile()
 
+    out_reward_path = out_dir / "reward_code.py"
     reward_src_path = Path(__file__).resolve().parents[1] / "compiler" / "generated_reward.py"
     reward_code = reward_src_path.read_text(encoding="utf-8") if reward_src_path.exists() else ""
+    if out_reward_path.exists():
+        candidate_reward = out_reward_path.read_text(encoding="utf-8")
+        # Guard against stale pre-Panda reward files that index data.mocap_pos[0] without ee_site fallback
+        if "ee_site" in candidate_reward or "mocap_pos" not in candidate_reward:
+            reward_code = candidate_reward
+
+    success_desc = (
+        "Two-stage tower completion + open gripper (`aperture > 0.045`) + 10 consecutive settled steps (`speed < 0.10 m/s`, `<= 1.8 cm` XY alignment)."
+        if sg.task.task_type == "multi_stack"
+        else "Task goal satisfaction + 10 consecutive settled verification steps."
+    )
 
     readme_md = f"""# WorldForge-RL Exported Gymnasium Package (`{sg.scene_id}`)
 
-Self-contained MuJoCo 3.x + Gymnasium reinforcement learning environment synthesized by **WorldForge Studio 2.0**.
+Self-contained MuJoCo 3.x + Gymnasium reinforcement learning environment featuring the 7-DoF Franka Emika Panda arm synthesized by **WorldForge Studio 2.0**.
 
 - **Scene ID**: `{sg.scene_id}`
 - **Task Type**: `{sg.task.task_type}`
 - **Task Description**: {sg.task.description}
 - **Stack Order (Base -> Top)**: `{sg.task.stack_order}`
 - **Max Episode Steps**: `400`
-- **Success Criterion**: Staged task completion + open gripper (`aperture > 0.045`) + 10 consecutive settled physics steps (`speed < 0.10 m/s`, `<= 1.8 cm` XY alignment).
+- **Success Criterion**: {success_desc}
 
 ## Quickstart
 
@@ -636,7 +782,7 @@ env.close()
 from __future__ import annotations
 
 import json
-import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -651,9 +797,15 @@ if str(HERE) not in sys.path:
 
 from reward_code import compute_reward
 
+PANDA_Q_HOME = np.array([0.0, -0.35, 0.0, -2.05, 0.0, 1.70, -0.7853], dtype=np.float64)
+PANDA_EE_R_GOAL = np.array(
+    [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+    dtype=np.float64,
+)
+
 
 class WorldForgeStandaloneEnv(gym.Env):
-    """Self-contained Gymnasium environment wrapping {sg.scene_id} in MuJoCo 3.x."""
+    """Self-contained Gymnasium environment wrapping {sg.scene_id} with Franka Panda 4-DoF DLS IK."""
 
     metadata = {{"render_modes": ["rgb_array"], "render_fps": 25}}
 
@@ -673,7 +825,7 @@ class WorldForgeStandaloneEnv(gym.Env):
         self.n_substeps = n_substeps
         self.max_delta = max_delta_m
         self.max_episode_steps = max_episode_steps
-        self.settle_steps_required = settle_steps_required
+        self.settle_steps_required = max(1, int(settle_steps_required))
         self.randomize_reset = randomize_reset
         self._elapsed_steps = 0
         self._settle_steps = 0
@@ -683,6 +835,7 @@ class WorldForgeStandaloneEnv(gym.Env):
 
         self.model = mujoco.MjModel.from_xml_path(str(xml_path))
         self.data = mujoco.MjData(self.model)
+        self._ik_data = mujoco.MjData(self.model)
 
         self._obj_body_ids = []
         self._free_qpos_addrs = []
@@ -704,18 +857,74 @@ class WorldForgeStandaloneEnv(gym.Env):
             low=-1.0, high=1.0, shape=(4,), dtype=np.float32
         )
 
-        self._mocap_id = 0
-        self._finger_act_L = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "finger_actuator")
-        self._finger_act_R = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "finger_actuator_R")
-        self._finger_jnt_L = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint_L")
-        self._finger_jnt_R = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint_R")
+        self._ee_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "ee_site")
+        arm_jids = [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{{i}}") for i in range(1, 8)]
+        self._arm_qpos_adr = np.array([self.model.jnt_qposadr[j] for j in arm_jids], dtype=int)
+        self._arm_dof_adr = np.array([self.model.jnt_dofadr[j] for j in arm_jids], dtype=int)
+        self._arm_q_low = np.array([self.model.jnt_range[j, 0] for j in arm_jids], dtype=np.float64)
+        self._arm_q_high = np.array([self.model.jnt_range[j, 1] for j in arm_jids], dtype=np.float64)
+        self._arm_act_ids = np.array(
+            [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"actuator{{i}}") for i in range(1, 8)],
+            dtype=int,
+        )
+
+        self._finger_jnt_L = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint1")
+        self._finger_jnt_R = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_joint2")
+        self._finger_q_L = int(self.model.jnt_qposadr[self._finger_jnt_L])
+        self._finger_q_R = int(self.model.jnt_qposadr[self._finger_jnt_R])
+        self._finger_act_L = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "finger_actuator_1")
+        self._finger_act_R = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "finger_actuator_2")
+
+        self._jacp = np.zeros((3, self.model.nv), dtype=np.float64)
+        self._jacr = np.zeros((3, self.model.nv), dtype=np.float64)
+        table_z = float(self.scene_data.get("table_z", 0.0))
+        self._ee_target = np.array([0.0, 0.0, table_z + 0.25], dtype=np.float64)
         self._renderer: mujoco.Renderer | None = None
 
+    def _solve_ik(
+        self,
+        target_pos: np.ndarray,
+        q_seed: np.ndarray,
+        n_iters: int = 6,
+        lam: float = 0.025,
+        rot_weight: float = 0.7,
+        nullspace_gain: float = 0.08,
+        step_limit: float = 0.15,
+    ) -> np.ndarray:
+        self._ik_data.qpos[self._arm_qpos_adr] = q_seed
+        for _ in range(n_iters):
+            mujoco.mj_fwdPosition(self.model, self._ik_data)
+            pos_err = target_pos - self._ik_data.site_xpos[self._ee_site_id]
+            r_cur = self._ik_data.site_xmat[self._ee_site_id].reshape(3, 3)
+            rot_err = 0.5 * (
+                np.cross(r_cur[:, 0], PANDA_EE_R_GOAL[:, 0])
+                + np.cross(r_cur[:, 1], PANDA_EE_R_GOAL[:, 1])
+                + np.cross(r_cur[:, 2], PANDA_EE_R_GOAL[:, 2])
+            )
+            if np.linalg.norm(pos_err) < 2e-4 and np.linalg.norm(rot_err) < 1e-3:
+                break
+            err = np.concatenate([pos_err, rot_weight * rot_err])
+            mujoco.mj_jacSite(self.model, self._ik_data, self._jacp, self._jacr, self._ee_site_id)
+            jac = np.vstack([self._jacp[:, self._arm_dof_adr], self._jacr[:, self._arm_dof_adr]])
+            jjt = jac @ jac.T + (lam * lam) * np.eye(6)
+            j_pinv = jac.T @ np.linalg.inv(jjt)
+            null_proj = np.eye(7) - j_pinv @ jac
+            q_cur = self._ik_data.qpos[self._arm_qpos_adr]
+            dq = j_pinv @ err + null_proj @ (nullspace_gain * (PANDA_Q_HOME - q_cur))
+            dq = np.clip(dq, -step_limit, step_limit)
+            self._ik_data.qpos[self._arm_qpos_adr] = np.clip(
+                q_cur + dq, self._arm_q_low, self._arm_q_high
+            )
+        return self._ik_data.qpos[self._arm_qpos_adr].copy()
+
+    def get_ee_pos(self) -> np.ndarray:
+        return self.data.site_xpos[self._ee_site_id].copy()
+
     def _obs(self) -> np.ndarray:
-        parts = [self.data.mocap_pos[self._mocap_id].copy()]
+        parts = [self.get_ee_pos()]
         parts.append(np.array([
-            self.data.qpos[self.model.jnt_qposadr[self._finger_jnt_L]],
-            self.data.qpos[self.model.jnt_qposadr[self._finger_jnt_R]],
+            self.data.qpos[self._finger_q_L],
+            self.data.qpos[self._finger_q_R],
         ], dtype=np.float64))
         for bid in self._obj_body_ids:
             parts.append(self.data.xpos[bid].copy())
@@ -727,6 +936,7 @@ class WorldForgeStandaloneEnv(gym.Env):
 
     def _compute_reward(self) -> tuple[float, bool, dict[str, Any]]:
         raw_reward, raw_term, info = compute_reward(self.model, self.data, self.scene_data)
+        info = dict(info)
         if raw_term:
             self._settle_steps += 1
         else:
@@ -734,7 +944,6 @@ class WorldForgeStandaloneEnv(gym.Env):
 
         settled_term = bool(self._settle_steps >= self.settle_steps_required)
         if raw_term and not settled_term:
-            # Hold back the +10.0 terminal bonus until the tower has remained settled for 10 steps
             raw_reward -= 10.0
 
         info["settle_steps"] = self._settle_steps
@@ -752,19 +961,41 @@ class WorldForgeStandaloneEnv(gym.Env):
             for qadr in self._free_qpos_addrs:
                 jitter_xy = self.np_random.uniform(-0.01, 0.01, size=2)
                 self.data.qpos[qadr : qadr + 2] += jitter_xy
+        table_z = float(self.scene_data.get("table_z", 0.0))
+        self._ee_target = np.array([0.0, 0.0, table_z + 0.25], dtype=np.float64)
+        q_init = self._solve_ik(self._ee_target, PANDA_Q_HOME, n_iters=80)
+        self.data.qpos[self._arm_qpos_adr] = q_init
+        self.data.qpos[self._finger_q_L] = 0.04
+        self.data.qpos[self._finger_q_R] = 0.04
+        self.data.qvel[:] = 0.0
+        self.data.ctrl[self._arm_act_ids] = q_init
+        self.data.ctrl[self._finger_act_L] = 0.04
+        self.data.ctrl[self._finger_act_R] = 0.04
         mujoco.mj_forward(self.model, self.data)
-        self.data.mocap_pos[self._mocap_id] = self.data.xpos[
-            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "gripper_base")
-        ].copy()
         return self._obs(), {{"success": False, "is_success": False}}
 
     def step(self, action: np.ndarray):
         self._elapsed_steps += 1
         action = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
-        self.data.mocap_pos[self._mocap_id] += action[:3] * self.max_delta
+        cur_ee = self.get_ee_pos()
+        self._ee_target = self._ee_target + action[:3].astype(np.float64) * self.max_delta
+        diff = self._ee_target - cur_ee
+        dnorm = float(np.linalg.norm(diff))
+        if dnorm > 0.03:
+            self._ee_target = cur_ee + diff * (0.03 / dnorm)
+
+        tz = float(self.scene_data.get("table_z", 0.0))
+        self._ee_target[0] = float(np.clip(self._ee_target[0], -0.30, 0.30))
+        self._ee_target[1] = float(np.clip(self._ee_target[1], -0.30, 0.30))
+        self._ee_target[2] = float(np.clip(self._ee_target[2], tz + 0.02, tz + 0.50))
+
         grip_target = float((action[3] + 1.0) / 2.0 * 0.04)
         self.data.ctrl[self._finger_act_L] = grip_target
         self.data.ctrl[self._finger_act_R] = grip_target
+
+        q_des = self._solve_ik(self._ee_target, self.data.qpos[self._arm_qpos_adr], n_iters=6)
+        self.data.ctrl[self._arm_act_ids] = q_des
+
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.model, self.data)
         obs = self._obs()
@@ -777,7 +1008,17 @@ class WorldForgeStandaloneEnv(gym.Env):
             return None
         w, h = self.scene_data.get("camera", {{}}).get("resolution", [640, 480])
         if self._renderer is None:
-            self._renderer = mujoco.Renderer(self.model, height=h, width=w)
+            if sys.platform == "linux" and "DISPLAY" not in os.environ:
+                if "MUJOCO_GL" not in os.environ:
+                    os.environ["MUJOCO_GL"] = "egl"
+            try:
+                self._renderer = mujoco.Renderer(self.model, height=h, width=w)
+            except Exception:
+                if sys.platform == "linux" and os.environ.get("MUJOCO_GL") != "osmesa":
+                    os.environ["MUJOCO_GL"] = "osmesa"
+                    self._renderer = mujoco.Renderer(self.model, height=h, width=w)
+                else:
+                    raise
         cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "render_cam")
         self._renderer.update_scene(self.data, camera=cam_id if cam_id >= 0 else -1)
         return self._renderer.render()
@@ -791,7 +1032,7 @@ class WorldForgeStandaloneEnv(gym.Env):
 try:
     gym.register(
         id="WorldForge-{sg.scene_id}-v0",
-        entry_point="run_standalone:WorldForgeStandaloneEnv",
+        entry_point=WorldForgeStandaloneEnv,
         max_episode_steps=400,
     )
 except Exception:
@@ -815,6 +1056,7 @@ if __name__ == "__main__":
     print(f"Simulated 250 Gymnasium steps of {sg.scene_id} (return={{total_return:.2f}}, successes={{success_count}})")
 '''
 
+    panda_assets_dir = get_panda_assets_dir()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(f"{clean_id}/environment.xml", mjcf_xml)
@@ -823,6 +1065,11 @@ if __name__ == "__main__":
         zf.writestr(f"{clean_id}/run_standalone.py", standalone_runner)
         zf.writestr(f"{clean_id}/README.md", readme_md)
         zf.writestr(f"{clean_id}/requirements.txt", requirements_txt)
+        if panda_assets_dir.is_dir():
+            for asset_file in sorted(panda_assets_dir.rglob("*")):
+                if asset_file.is_file():
+                    rel_asset = asset_file.relative_to(panda_assets_dir).as_posix()
+                    zf.write(asset_file, arcname=f"{clean_id}/assets/{rel_asset}")
         if (out_dir / "frame0_masks.png").exists():
             zf.write(out_dir / "frame0_masks.png", arcname=f"{clean_id}/frame0_masks.png")
         if (out_dir / "diff_overlay.png").exists():
@@ -864,11 +1111,13 @@ async def upload_video(file: UploadFile = File(...)) -> dict[str, Any]:
             detail=f"Invalid Content-Type '{content_type}'. Expected video/*.",
         )
 
-    uploads_dir = (OUTPUTS_ROOT / "uploads").resolve()
-    uploads_dir.mkdir(parents=True, exist_ok=True)
+    uploads_root = (OUTPUTS_ROOT / "uploads").resolve()
+    upload_id = uuid.uuid4().hex[:10]
+    upload_dir = (uploads_root / upload_id).resolve()
+    upload_dir.mkdir(parents=True, exist_ok=True)
 
-    dest_path = (uploads_dir / clean_name).resolve()
-    if dest_path.parent != uploads_dir:
+    dest_path = (upload_dir / clean_name).resolve()
+    if dest_path.parent != upload_dir:
         raise HTTPException(status_code=400, detail="Invalid upload filename")
 
     total_bytes = 0
@@ -886,19 +1135,23 @@ async def upload_video(file: UploadFile = File(...)) -> dict[str, Any]:
                         detail=f"Uploaded video exceeds maximum allowed size of {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
                     )
                 buffer.write(chunk)
-    except HTTPException:
+    except Exception:
         if dest_path.exists():
             try:
                 dest_path.unlink()
             except OSError:
                 pass
+        try:
+            upload_dir.rmdir()
+        except OSError:
+            pass
         raise
 
     return {
         "status": "success",
         "filename": clean_name,
         "video_path": str(dest_path),
-        "video_url": f"/outputs/uploads/{clean_name}",
+        "video_url": f"/outputs/uploads/{upload_id}/{clean_name}",
         "size_bytes": dest_path.stat().st_size,
     }
 

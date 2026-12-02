@@ -386,7 +386,7 @@ class SAM31Tracker:
         scene_id = Path(video_path).stem if video_path else "video_scene"
 
         # Tier 1: Hosted Meta SAM 3.1 API
-        if self.api_key:
+        if self.api_key and self.api_url and self.api_url.strip():
             try:
                 res = self._call_sam_api(video_path, prompts, frames_rgb, object_ids=object_ids)
                 if res and res.tracks:
@@ -447,7 +447,7 @@ class SAM31Tracker:
         frames_rgb = [rgb_frame]
 
         # Tier 1
-        if self.api_key:
+        if self.api_key and self.api_url and self.api_url.strip():
             try:
                 res = self._call_sam_api("frame0.png", prompts, frames_rgb, object_ids=object_ids)
                 if res and res.tracks:
@@ -999,7 +999,7 @@ class SAM31Tracker:
             or []
         )
 
-        max_mask_area = int(h * w * 0.85)
+        max_mask_area = int(h * w * (0.25 if object_ids is None else 0.85))
         min_mask_area = 250 if object_ids is None else 20
 
         for idx, item in enumerate(raw_items):
@@ -1050,6 +1050,7 @@ class SAM31Tracker:
             )
 
         tracks = _deduplicate_tracks(tracks, object_ids)
+        provider_used = "unsloth/sam3.1 (Colab/Kaggle T4 GPU)"
 
         # In open multi-object discovery (e.g. multi_stack video with 3 objects), if the
         # single-argmax Colab endpoint returned fewer distinct objects than requested prompts,
@@ -1063,6 +1064,7 @@ class SAM31Tracker:
                 cv_res = self._segment_opencv_video(scene_id, frames_rgb, prompts, object_ids=None)
                 if len(cv_res.tracks) >= len(prompts):
                     tracks = cv_res.tracks
+                    provider_used = "opencv-hsv (offline)"
 
         return SamTrackingResult(
             scene_id=scene_id,
@@ -1072,7 +1074,7 @@ class SAM31Tracker:
             frame0_rgb=f0,
             frame0_depth=None,
             video_path=video_path,
-            sam_provider_used="unsloth/sam3.1 (Colab/Kaggle T4 GPU)",
+            sam_provider_used=provider_used,
         )
 
     def _call_local_hf_sam3(
@@ -1193,17 +1195,23 @@ def segment_from_sim_env(
     renderer = mujoco.Renderer(env.model, height=h, width=w)
     cam_id = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, "render_cam")
 
-    renderer.update_scene(env.data, camera=cam_id if cam_id >= 0 else -1)
+    # Exclude robot visual/collision geoms (groups 2 and 3) and sites from Frame 0 object perception
+    vopt = mujoco.MjvOption()
+    vopt.geomgroup[2] = 0
+    vopt.geomgroup[3] = 0
+    vopt.sitegroup[:] = 0
+
+    renderer.update_scene(env.data, camera=cam_id if cam_id >= 0 else -1, scene_option=vopt)
     frame0_rgb = renderer.render().copy()
 
     renderer.enable_depth_rendering()
-    renderer.update_scene(env.data, camera=cam_id if cam_id >= 0 else -1)
+    renderer.update_scene(env.data, camera=cam_id if cam_id >= 0 else -1, scene_option=vopt)
     frame0_depth = renderer.render().copy()
     renderer.disable_depth_rendering()
 
     tracks_dict: dict[str, ObjectMaskTrack] = {}
     renderer.enable_segmentation_rendering()
-    renderer.update_scene(env.data, camera=cam_id if cam_id >= 0 else -1)
+    renderer.update_scene(env.data, camera=cam_id if cam_id >= 0 else -1, scene_option=vopt)
     seg0 = renderer.render().copy()
     renderer.disable_segmentation_rendering()
 
@@ -1238,7 +1246,7 @@ def segment_from_sim_env(
             env.step(action)
 
         renderer.enable_segmentation_rendering()
-        renderer.update_scene(env.data, camera=cam_id if cam_id >= 0 else -1)
+        renderer.update_scene(env.data, camera=cam_id if cam_id >= 0 else -1, scene_option=vopt)
         seg_t = renderer.render().copy()
         renderer.disable_segmentation_rendering()
 

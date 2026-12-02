@@ -344,3 +344,129 @@ def test_video_path_confinement_rejects_etc_passwd():
 
     with pytest.raises(ValueError):
         validate_safe_video_path("../../etc/passwd.mp4")
+
+
+def test_baseten_multistack_cylinder_no_index_error():
+    """Verify _call_baseten_api formats non-box multi_stack objects without IndexError."""
+    import json as _json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    geom = LiftedSceneGeometry(
+        scene_id="cyl_stack",
+        table_z=0.0,
+        camera=CameraSpec(pos=(0.6, -0.6, 0.8), lookat=(0.0, 0.0, 0.05)),
+        objects=[
+            LiftedObject(id="cyl_0", label="wide cylinder", primitive="cylinder", size=[0.03, 0.02], position=(0.08, 0.0, 0.021)),
+            LiftedObject(id="box_1", label="small box", primitive="box", size=[0.02, 0.02, 0.02], position=(-0.08, 0.0, 0.021)),
+        ],
+    )
+    reasoner = MuseSparkReasoner(provider="baseten", baseten_api_key="test-key")
+    local_sg = reasoner._synthesize_local(geom, "stack small box on wide cylinder", "multi_stack")
+    fake_chunk = SimpleNamespace(
+        choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content="CoM OK", content=_json.dumps(local_sg.model_dump())))]
+    )
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.return_value = [fake_chunk]
+    with patch("openai.OpenAI", return_value=mock_client):
+        out = reasoner.synthesize_scene_graph(geom, user_prompt="stack small box on wide cylinder")
+    assert out.task.task_type == "multi_stack"
+    assert "D6.0x4.0cm" in reasoner.last_reasoning_trace
+
+
+def test_pipeline_emits_enriched_sse_and_persists_repaired_reward():
+    """Verify Stage 1-8 SSE events include expected frontend fields and Stage 7 writes repaired reward_code.py."""
+    events: list[dict] = []
+    result = run_worldforge_pipeline(
+        scene_id="scene1_pick_place",
+        inject_fault=True,
+        provider="local",
+        quick_ppo=True,
+        on_stage_event=events.append,
+    )
+    assert result["repair_attempts"] >= 2
+    assert any(e.get("stage") == 4 and "scene_graph" in e for e in events)
+    assert any(e.get("stage") == 5 and "mjcf_xml" in e for e in events)
+    assert any(e.get("stage") == 6 and "reward_code" in e for e in events)
+    assert any(e.get("stage") == 7 and e.get("status") == "self_healing" and e.get("repair_diff") for e in events)
+    assert any(e.get("stage") == 8 and "mean_iou" in e and "per_object_iou" in e for e in events)
+    saved_reward = (Path(__file__).resolve().parents[1] / "outputs" / "scene1_pick_place" / "reward_code.py").read_text(encoding="utf-8")
+    assert "def compute_reward" in saved_reward
+    assert result["cost_telemetry"]["pricing_tier"] == "contributor"
+    assert "initial_mean_iou" in result["render_diff"]
+
+
+def test_pipeline_preserves_llm_waypoints_without_overwriting():
+    """Verify _ground_reconstructed_scene_graph retains Stage 3 LLM-refined waypoints."""
+    from src.pipeline import _ground_reconstructed_scene_graph, _load_golden_scene
+
+    ref_sg, _ = _load_golden_scene("scene1_pick_place")
+    custom_sg = ref_sg.model_copy(deep=True)
+    custom_wps = [(0.15, 0.0, 0.19, 1.0), (0.15, 0.0, 0.052, -1.0)]
+    custom_sg.task.waypoints = custom_wps
+    reasoner = MuseSparkReasoner(provider="local")
+    grounded = _ground_reconstructed_scene_graph(custom_sg, ref_sg, reasoner, task_prompt=None)
+    assert grounded.task.waypoints == custom_wps
+
+
+def test_modal_cloud_repair_forwards_live_llm_and_avoids_double_cost(monkeypatch):
+    """Verify ModalSandboxRunner._run_repair_cloud forwards use_live_llm & repaired_reward_code without double-counting."""
+    import json as _json
+    from unittest.mock import MagicMock
+    from src.sandbox.modal_executor import ModalSandboxRunner
+    from src.validation.repair_loop import CostTracker
+
+    with open(Path(__file__).resolve().parents[1] / "configs" / "scenes" / "scene1_pick_place.json") as f:
+        sg = SceneGraph.model_validate(_json.load(f))
+
+    payload = {
+        "success": True,
+        "attempts": 2,
+        "repairs_applied": ["Attempt 1: Live Baseten Muse Spark AST-patched reward for gate 3"],
+        "repair_diff": "--- a\n+++ b\n",
+        "repaired_reward_code": "def compute_reward(model, data, scene):\n    return float(np.linalg.norm(data.site_xpos[0])), False, {}\n",
+        "passed": True,
+        "failed_gate": None,
+        "gate_results": {"1": {"passed": True}, "2": {"passed": True}, "3": {"passed": True, "mean_random_return": 1.0}, "4": {"passed": True, "total_reward": 20.0}},
+        "diagnostics": "",
+        "cost": {"in": 100, "out": 50, "cpu": 1.5, "call_log": [{"model": "meta-models/muse-spark-open-1026", "input_tokens": 100, "output_tokens": 50, "purpose": "llm_repair_gate_3"}]},
+    }
+    mock_proc = MagicMock()
+    mock_proc.returncode = 0
+    mock_proc.stdout.read.return_value = _json.dumps(payload) + "\n"
+    mock_sb = MagicMock()
+    mock_sb.exec.return_value = mock_proc
+
+    monkeypatch.setenv("MODAL_TOKEN_ID", "tok_test")
+    monkeypatch.setenv("BASETEN_API_KEY", "baseten_test")
+    tracker = CostTracker(pricing_tier="contributor")
+    runner = ModalSandboxRunner(cost_tracker=tracker)
+    runner._create_modal_sandbox = MagicMock(return_value=mock_sb)
+
+    res = runner.run_repair(sg, max_tries=4, use_live_llm=True)
+    assert res.success
+    assert "use_live_llm=True" in mock_sb.exec.call_args[0][2]
+    assert "def compute_reward" in res.repaired_reward_code
+    assert callable(res.repaired_reward_fn)
+    assert tracker.total_input_tokens == 100
+    assert tracker.total_output_tokens == 50
+    assert len(tracker.call_log) == 1
+
+
+def test_preset_scene3_falls_back_to_sim_seg_when_sam_endpoint_dead(monkeypatch):
+    """Verify unreachable SAM31_ENDPOINT_URL on a preset scene falls back to sim-depth-seg, not opencv-hsv."""
+    monkeypatch.setenv("SAM31_ENDPOINT_URL", "https://127.0.0.1:1/unreachable")
+    monkeypatch.delenv("META_API_KEY", raising=False)
+    monkeypatch.delenv("SAM_API_KEY", raising=False)
+    monkeypatch.delenv("SAM_API_URL", raising=False)
+    monkeypatch.delenv("BASETEN_API_KEY", raising=False)
+
+    result = run_worldforge_pipeline(
+        scene_id="scene3_articulated_drawer",
+        inject_fault=False,
+        provider="auto",
+        quick_ppo=True,
+    )
+    assert result["sam_provider_used"] == "sim-depth-seg (offline)"
+    assert result["render_diff"]["passed"] is True
+    assert result["render_diff"]["mean_iou"] >= 0.75

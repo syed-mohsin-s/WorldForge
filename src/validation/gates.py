@@ -47,6 +47,7 @@ class ValidationSuite:
         self.reward_fn = reward_fn
         # Populated by gate 3 for use in gates 4 and 5
         self._mean_random_return: float = 0.0
+        self._mean_step_random_return: float = 0.0
 
     def run_all(
         self,
@@ -58,8 +59,11 @@ class ValidationSuite:
         report = ValidationReport(passed=True, failed_gate=None)
         if cached_gate_results:
             report.gate_results.update(cached_gate_results)
-            if 3 in cached_gate_results and "mean_random_return" in cached_gate_results[3]:
-                self._mean_random_return = float(cached_gate_results[3]["mean_random_return"])
+            if 3 in cached_gate_results:
+                if "mean_random_return" in cached_gate_results[3]:
+                    self._mean_random_return = float(cached_gate_results[3]["mean_random_return"])
+                if "mean_step_random_return" in cached_gate_results[3]:
+                    self._mean_step_random_return = float(cached_gate_results[3]["mean_step_random_return"])
 
         for gate_num in range(start_from_gate, 6):
             if gate_num == 5 and not run_gate5:
@@ -127,12 +131,9 @@ class ValidationSuite:
         env = WorldForgeEnv(self.scene, reward_fn=self.reward_fn, render_mode=None)
         env.reset(seed=42)
 
-        manipulated_id = self.scene.task.manipulated_object_id
         resting_ids: list[str] = []
         for obj in self.scene.objects:
             if obj.parent_id is not None:
-                continue
-            if obj.id == manipulated_id:
                 continue
             if obj.is_static:
                 continue
@@ -211,6 +212,7 @@ class ValidationSuite:
 
         reward_std = float(np.std(all_rewards))
         mean_return = float(np.mean(episode_returns))
+        mean_step_reward = float(np.mean(all_rewards))
 
         if reward_std <= 1e-4:
             return {
@@ -218,14 +220,17 @@ class ValidationSuite:
                 "reason": f"Reward std={reward_std:.6f} <= 1e-4 (degenerate)",
                 "reward_std": reward_std,
                 "mean_random_return": mean_return,
+                "mean_step_random_return": mean_step_reward,
             }
 
         self._mean_random_return = mean_return
+        self._mean_step_random_return = mean_step_reward
 
         return {
             "passed": True,
             "reward_std": reward_std,
             "mean_random_return": mean_return,
+            "mean_step_random_return": mean_step_reward,
         }
 
     # ------------------------------------------------------------------
@@ -241,9 +246,9 @@ class ValidationSuite:
 
         total_reward = 0.0
         terminated_flag = False
-        max_steps_per_wp = 60
+        max_steps_per_wp = 75
         dwell_steps = 15
-        tolerance = 0.005  # 5 mm
+        tolerance = 0.010  # 10 mm physical PD tracking tolerance
 
         prev_grip_cmd: float | None = None
 
@@ -283,7 +288,7 @@ class ValidationSuite:
             prev_grip_cmd = grip_cmd
 
             for step_i in range(max_steps_per_wp):
-                grip = env.data.mocap_pos[0].copy()
+                grip = env.get_ee_pos() if hasattr(env, "get_ee_pos") else env.data.mocap_pos[0].copy()
                 err = np.array([wx, wy, wz]) - grip
                 dist = float(np.linalg.norm(err))
 
@@ -342,32 +347,38 @@ class ValidationSuite:
     def _gate_5(self) -> dict[str, Any]:
         from src.validation.ppo_runner import train_and_evaluate_ppo
 
+        eval_steps = 220 if self.scene.task.task_type == "multi_stack" else 150
         result = train_and_evaluate_ppo(
             self.scene,
             total_timesteps=8192,
             n_envs=4,
+            eval_steps=eval_steps,
             reward_fn=self.reward_fn,
         )
 
         ppo_return = result.eval_mean_return
-        beats_random = ppo_return > self._mean_random_return
+        scaled_random = self._mean_step_random_return * eval_steps
+        baseline = max(self._mean_random_return, scaled_random)
+        beats_random = ppo_return > baseline
 
         if not beats_random:
             return {
                 "passed": False,
                 "reason": (
                     f"PPO return ({ppo_return:.2f}) does not beat "
-                    f"random baseline ({self._mean_random_return:.2f})"
+                    f"equal-horizon random baseline ({baseline:.2f})"
                 ),
                 "ppo_return": ppo_return,
-                "random_return": self._mean_random_return,
+                "random_return": baseline,
+                "gate3_random_return": self._mean_random_return,
                 "learning_curve": result.learning_curve,
             }
 
         return {
             "passed": True,
             "ppo_return": ppo_return,
-            "random_return": self._mean_random_return,
+            "random_return": baseline,
+            "gate3_random_return": self._mean_random_return,
             "learning_curve": result.learning_curve,
         }
 

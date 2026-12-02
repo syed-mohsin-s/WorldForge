@@ -9,8 +9,14 @@ services:
       - "8000:8000"
     environment:
       - BASETEN_API_KEY=${BASETEN_API_KEY:-}
+      - BASETEN_BASE_URL=${BASETEN_BASE_URL:-https://inference.baseten.co/v1}
       - META_API_KEY=${META_API_KEY:-}
-      - MUJOCO_GL=${MUJOCO_GL:-osmesa}
+      - META_SAM_API_URL=${META_SAM_API_URL:-}
+      - SAM31_ENDPOINT_URL=${SAM31_ENDPOINT_URL:-}
+      - SAM31_LOCAL_HF=${SAM31_LOCAL_HF:-false}
+      - MODAL_TOKEN_ID=${MODAL_TOKEN_ID:-}
+      - MODAL_TOKEN_SECRET=${MODAL_TOKEN_SECRET:-}
+      - MUJOCO_GL=${MUJOCO_GL:-egl}
       - PYTHONUNBUFFERED=1
     volumes:
       # Persist generated MP4 rollouts, mask images, and synthesized MJCF XMLs
@@ -21,7 +27,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 30s
 
   # Optional decoupled development service for frontend hot-reloading
   frontend-dev:

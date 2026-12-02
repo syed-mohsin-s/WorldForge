@@ -2,9 +2,10 @@
 
 > **Autonomous Synthesis of Validated, Trainable MuJoCo 3.x Gymnasium Environments from Monocular Video & Natural Language Prompts**
 
-[![CI Tests](https://img.shields.io/badge/tests-102%20passed%20(100%25)-brightgreen.svg)]()
+[![CI Tests](https://img.shields.io/badge/tests-115%20passed%20(100%25)-brightgreen.svg)]()
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)]()
 [![MuJoCo 3.x](https://img.shields.io/badge/mujoco-3.17.0-orange.svg)]()
+[![Franka Panda](https://img.shields.io/badge/robot-Franka%20Emika%20Panda%207--DoF-teal.svg)]()
 [![Baseten](https://img.shields.io/badge/Baseten-meta--models%2Fmuse--spark--open--1026-violet.svg)]()
 [![React 19](https://img.shields.io/badge/frontend-React%2019%20%2B%20Three.js-cyan.svg)]()
 [![Docker](https://img.shields.io/badge/docker-ready-blue.svg)]()
@@ -16,18 +17,18 @@
   <img src="docs/assets/image.png" alt="WorldForge Studio 2.0 Live Cockpit" width="100%">
 </p>
 <p align="center">
-  <em><b>Figure 1: WorldForge Studio 2.0 Live Cockpit</b> — Interactive Three.js WebGL PBR stage, 8-Stage Autonomous Pipeline execution with live SSE streaming, real-time MuJoCo 3.17 Cartesian physics controls, and 1-click Gymnasium package export.</em>
+  <em><b>Figure 1: WorldForge Studio 2.0 Live Cockpit</b> — Interactive Three.js WebGL PBR stage with 7-DoF Franka Emika Panda kinematics, 8-Stage Autonomous Pipeline execution with live SSE streaming, real-time MuJoCo 3.17 Cartesian IK controls, and direct Gymnasium package export.</em>
 </p>
 
 ---
 
 ## What is WorldForge?
 
-**WorldForge** transforms uncalibrated monocular tabletop videos or natural language task intents into fully grounded, physics-accurate, and trainable **MuJoCo 3.17 Gymnasium RL environments** in under 30 seconds. By automating vision tracking, metric 3D lifting, physical spatial reasoning, MJCF compilation, dense reward generation, and multi-gate physics verification, WorldForge reduces manual robot simulation setup time from **~6 hours to under 30 seconds** (a **>700× acceleration**).
+**WorldForge** autonomously synthesizes validated, physically grounded **MuJoCo 3.17 Gymnasium RL environments** from uncalibrated monocular tabletop videos or natural language task prompts in under 30 seconds. By automating vision tracking, metric 3D lifting, physical spatial reasoning, MJCF compilation with a **7-DoF Franka Emika Panda** arm, dense reward generation, and multi-gate physics verification, WorldForge turns raw visual demonstrations into trainable manipulation environments.
 
 ```
 Uncalibrated Video / Prompt  ──►  WorldForge Studio  ──►  Deployable Gymnasium Package (.zip)
-   (Real phone video or          (8-stage autonomous        (MuJoCo MJCF + Gymnasium Env
+   (Real phone video or          (8-stage autonomous        (Franka Panda MJCF + Assets + Gym Env
     task description)             verification pipeline)     + Dense Rewards + PPO Policy)
 ```
 
@@ -35,14 +36,15 @@ Uncalibrated Video / Prompt  ──►  WorldForge Studio  ──►  Deployable
 
 ## Key Capabilities
 
-- **100% Python MuJoCo 3.17 Ground Truth**: Contact dynamics, elliptic friction cones (`condim="4"`), Cartesian mocap kinematics, and residual PPO policy training execute in real MuJoCo 3.17. The frontend contains zero synthetic telemetry or simulated client-side mock physics.
-- **Baseten Muse Spark Reasoning**: Native integration with `meta-models/muse-spark-open-1026` via Baseten's OpenAI-compatible inference endpoint, streaming live spatial chain-of-thought traces with concise executive summaries.
-- **Metric Camera Calibration via A4 SolvePnP**: Detects metric A4 calibration sheets ($0.297\,\text{m} \times 0.210\,\text{m}$ at $z = 0$) in Frame 0 to solve phone camera extrinsics and intrinsics using `cv2.solvePnP`, lifting realistic 3D extents via ray-plane intersection and achieving up to **75%+ Mask IoU** on real phone video.
-- **Prompt-Driven Multi-Stacking with CoM Stability**: Synthesizes complex multi-object stacking towers (`multi_stack`) from user prompts. Evaluates Center-of-Mass (CoM) stability, footprint bounding box areas, and 2D visual extent tiebreaking to order objects from stable wide bases to lighter tops.
-- **Automated Self-Healing Loop**: If physics gates fail (such as static drift, penetration explosion, or degenerate zero-variance reward), Muse Spark diagnoses runtime stack traces and auto-generates unified AST patches to hot-reload and re-verify the environment.
-- **Hardened AST Sandbox with Subprocess Timeouts**: Restricts synthesized reward code to mathematical and kinematic operations, disallowing dunder escapes, file I/O, and unsafe pickling, guarded by POSIX `SIGALRM` and per-call execution deadlines that prevent runaway loops.
-- **1-Click Self-Contained Gymnasium Export**: Generates a complete, downloadable `.zip` package with `gym.register(...)`, `run_standalone.py`, modular reward code, 10-step consecutive velocity settlement verification, and domain randomization (`±1 cm` initial reset perturbation).
-- **Dual-Cockpit Studio UI**: Built with React 19, Vite, Tailwind CSS, and Three.js PBR rendering, featuring real-time Server-Sent Events (SSE) telemetry, 4-DoF manual jogging, and visual diff mask overlays.
+- **NVIDIA-Standard Franka Emika Panda Embodiment**: Compiles MuJoCo 3.17 environments with the 7-DoF **Franka Emika Panda + parallel Franka Hand** (standard across NVIDIA `PhysicalAI-Robotics-Manipulation`, `GR00T-X-Embodiment-Sim`, and Isaac Lab, vendored from Apache-2.0 MuJoCo Menagerie). Drives joints in real time via 6D Damped Least Squares Jacobian IK (`mujoco.mj_jacSite`) with nullspace posture regularization behind a unified 4-DoF `[dx, dy, dz, grip_cmd]` Gymnasium interface.
+- **Native Python MuJoCo 3.17 Simulation**: Contact dynamics, elliptic friction cones (`condim="4"`), gravity compensation (`gravcomp="1"`), flush fingertip grip pads, and residual PPO policy training execute natively in MuJoCo 3.17, streaming exact link poses (`armTransforms`) directly to Three.js.
+- **Baseten Muse Spark Reasoning**: Native integration with `meta-models/muse-spark-open-1026` via Baseten's OpenAI-compatible inference endpoint, streaming live spatial chain-of-thought traces alongside offline deterministic fallbacks.
+- **Metric Camera Calibration via A4 SolvePnP**: Detects metric A4 calibration sheets ($0.297\,\text{m} \times 0.210\,\text{m}$ at $z = 0$) in Frame 0 to solve phone camera extrinsics and intrinsics using `cv2.solvePnP`, lifting metric 3D extents via ray-plane intersection.
+- **Prompt-Driven Multi-Stacking with CoM Stability**: Synthesizes multi-object stacking towers (`multi_stack`) from user prompts, ordering objects by CoM stability, footprint area, and relative stacking constraints (`"on top of"`).
+- **Automated Self-Healing Loop ($N = 4$)**: If Validation Gates 1–4 fail (numerical instability, static drift, zero-variance reward, or Oracle failure), Muse Spark / deterministic repair synthesizes unified AST patches, persists updated `reward_code.py`, and re-verifies the environment.
+- **Hardened AST Sandbox & Subprocess Verification**: Restricts generated reward functions to safe mathematical/kinematic operations inside scrubbed environments, guarded by AST allowlisting, POSIX `SIGALRM` timeouts, and reusable single-worker deadline enforcement.
+- **Direct Gymnasium Package Export**: Generates a self-contained `.zip` archive bundling the compiled MJCF, all 67 Franka Panda mesh assets, self-healed `reward_code.py`, standalone `WorldForgeStandaloneEnv` (`gym.register`), 10-step velocity settlement checks, and reset randomization.
+- **Studio 2.0 Web Interface**: Built with React 19, Vite, Tailwind CSS, and Three.js PBR rendering using a pre-baked multi-material `panda.glb` arm mesh, live SSE stage telemetry, per-tab simulation session isolation, and render-diff mask overlays.
 
 ---
 
@@ -59,7 +61,7 @@ Uncalibrated Video / Prompt  ──►  WorldForge Studio  ──►  Deployable
 Uncalibrated Monocular Video / Natural Language Prompt
          │
          ▼  (Stage 1: SAM 3.1 Perception)
- 4-Tier Tracker: Meta API ──► Self-Hosted Unsloth SAM 3.1 ──► Local OpenCV HSV Fallback
+ 4-Tier Tracker: Meta API ──► Custom Endpoint SAM 3.1 ──► Local HuggingFace Transformers ──► Local OpenCV HSV / Sim Fallback
  4px Boundary Erosion, Mask Centroid & Bounding Box Extraction
          │
          ▼  (Stage 2: 3D Metric Lifting & Calibration)
@@ -72,42 +74,42 @@ Uncalibrated Monocular Video / Natural Language Prompt
          │
          ▼  (Stage 4: Scene Graph Synthesis & Grounding)
  Pydantic V2 SceneGraph ── Auto-Snap Elevation Grounding (z = table_z + h/2 + 0.001m)
- Coordinate alignment & joint constraint hierarchy verification
+ Coordinate alignment, relative hierarchy transforms & joint constraint verification
          │
          ▼  (Stage 5: MJCF XML Compilation)
- SceneCompiler ── MuJoCo 3.17 XML with Mocap Welds, Elliptic Cones, and 2.5m x 2.5m Table
- Inner finger pads mounted flush (0.0 cm gap closed, 8.0 cm span open)
+ SceneCompiler ── MuJoCo 3.17 XML with 7-DoF Franka Emika Panda arm (mounted behind breadboard),
+ gravcomp="1", ee_site TCP, tight flush fingertip pads (0.0 cm closed / 8.0 cm open), & elliptic cones
          │
          ▼  (Stage 6: Multi-Stage Dense Reward Synthesis)
  Modular Reward Engine ── Dense tanh reach/grasp/lift shaping + 10-step velocity settlement
- AST Security Validator + Scrubbed Proxy Environment
+ AST Security Validator + Scrubbed Subprocess Runtime Verification
          │
          ▼  (Stage 7: 5-Gate Validation & Residual PPO)
  Gate 1: Numerical Stability (500 steps, zero NaNs, |qacc| < 1e6)
- Gate 2: Static Equilibrium (250 steps, drift < 2mm h, < 1mm v)
+ Gate 2: Static Equilibrium (250 steps, drift < 2mm h, < 1mm v across free bodies)
  Gate 3: Reward Variance (sigma > 1e-4, non-degenerate gradient)
- Gate 4: Closed-Loop Waypoint Oracle (deterministic solvability within horizon)
- Gate 5: Residual PPO Smoke Test (SB3 PPO beats random baseline)
- [Self-Healing Loop]: Hot-patches broken reward functions on Gate failure
+ Gate 4: Closed-Loop Waypoint Oracle (6D Jacobian DLS IK tracking along 3D waypoints)
+ Gate 5: Residual PPO Smoke Test (SB3 PPO vs equal-horizon random baseline)
+ [Self-Healing Loop]: Up to N=4 retries hot-patching broken reward functions on Gate 1–4 failure
          │
          ▼  (Stage 8: Render + Diff Visual Alignment)
- MuJoCo Offscreen EGL/OSMesa Rendering vs. Source Video Masks
+ Offscreen MuJoCo EGL/OSMesa Rendering (arm/site geomgroups hidden) vs. Source Masks
  Closed-loop coordinate refinement optimizing Mean Mask IoU (threshold >= 0.60)
          │
          ▼
- 1-Click Exportable Gymnasium Environment Package (.zip) & 4.0s Verification MP4
+ Direct Gymnasium Environment Package (.zip) & 4.0s Verification MP4
 ```
 
 ---
 
 ## Visual Alignment & Render-Diff Verification (Stage 8)
 
-WorldForge renders the synthesized MuJoCo environment offscreen from the calibrated camera pose and evaluates pixel-level **Mask IoU** against video Frame 0 to guarantee spatial and visual fidelity before acceptance:
+WorldForge renders the synthesized MuJoCo environment offscreen from the calibrated camera pose (hiding the robot arm's `group="2"`/`group="3"` geoms so tabletop object masks remain unoccluded) and computes pixel-level **Mask IoU** against Frame 0 masks prior to acceptance:
 
 | Golden Scene 1: Pick & Place | Golden Scene 2: Push Obstacle | Golden Scene 3: Articulated Drawer |
 |:---:|:---:|:---:|
 | <img src="outputs/scene1_pick_place/diff_overlay.png" width="300" alt="Scene 1 Diff Overlay"> | <img src="outputs/scene2_push_obstacle/diff_overlay.png" width="300" alt="Scene 2 Diff Overlay"> | <img src="outputs/scene3_articulated_drawer/diff_overlay.png" width="300" alt="Scene 3 Diff Overlay"> |
-| **Mask IoU: 100.0%** *(Green Overlap)* | **Mask IoU: 95.8%** *(Refined Fit)* | **Mask IoU: 88.4%** *(Kinematic Alignment)* |
+| **Mask IoU: 100.0%** *(Arm-Excluded Golden Ref)* | **Mask IoU: 100.0%** *(Arm-Excluded Golden Ref)* | **Mask IoU: 100.0%** *(Arm-Excluded Golden Ref)* |
 
 ---
 
@@ -117,37 +119,38 @@ Every synthesized environment is subjected to five objective validation gates be
 
 | Gate | Verification Target | Pass Criteria | Failure Remediation |
 |---|---|---|---|
-| **Gate 1** | Numerical Stability & Integration | 500 steps, `timestep=0.002s`, zero NaNs/Infs, $\|qacc\| < 10^6$ | Damps joint velocities, relaxes stiff contact constraints |
-| **Gate 2** | Static Equilibrium & Penetration | 250 unactuated steps, horizontal drift $< 2.0\,\text{mm}$, vertical drift $< 1.0\,\text{mm}$ | Auto-snaps object elevation to $z_{\text{table}} + \frac{h}{2} + 0.001\,\text{m}$ |
-| **Gate 3** | Non-Degenerate Reward Variance | 3 exploratory rollouts, standard deviation $\sigma > 10^{-4}$ | Triggers **Self-Healing Loop**: Muse Spark diagnoses failure & applies unified diff |
-| **Gate 4** | Closed-Loop Waypoint Oracle | Proportional Cartesian control along 3D waypoints reaches terminal goal | Adjusts approach heights, grasp dwells, and waypoints |
-| **Gate 5** | Residual PPO Trainability | Residual policy ($\mathbf{u} = \mathbf{u}_{\text{oracle}} + 0.15 \cdot \mathbf{u}_{\text{ppo}}$) outperforms random actions | Calibrates dense shaping weights and dwell steps |
+| **Gate 1** | Numerical Stability & Integration | 500 steps, `timestep=0.002s`, zero NaNs/Infs, $\|qacc\| < 10^6$ | Clamps minimum geom half-sizes to $5.0\,\text{mm}$; triggers self-healing patch |
+| **Gate 2** | Static Equilibrium & Penetration | 250 unactuated steps across free bodies, horizontal drift $< 2.0\,\text{mm}$, vertical drift $< 1.0\,\text{mm}$ | Increases free-joint damping ($\beta \ge 1.0$) to eliminate static drift |
+| **Gate 3** | Non-Degenerate Reward Variance | 3 exploratory rollouts, standard deviation $\sigma > 10^{-4}$ | Triggers **Self-Healing Loop**: Muse Spark diagnoses failure & applies unified AST patch |
+| **Gate 4** | Closed-Loop Waypoint Oracle | Jacobian DLS IK Cartesian control along 3D waypoints reaches terminal goal | Triggers **Self-Healing Loop** or flags kinematic obstruction |
+| **Gate 5** | Residual PPO Trainability | Convex residual policy ($\mathbf{u}_{\text{xyz}} = (1 - w)\mathbf{u}_{\text{oracle}} + w \mathbf{u}_{\text{ppo}}$, $w \le 0.08$) beats equal-horizon random baseline | Diagnostics log; flags reward shaping bounds or prompts policy retraining |
 
 ---
 
-## Golden Verification Benchmark Scenes
+## Benchmark Environments & Dynamic Synthesis
 
-WorldForge includes pre-calibrated golden benchmarks covering core manipulation primitives:
+WorldForge provides pre-calibrated golden benchmarks for core manipulation primitives (Scenes 1–3), alongside dynamic prompt-driven multi-object stacking synthesis:
 
-| Scene Preset | Task Type | Manipulated Object | Distractors / Articulation | Waypoints | Objective |
+| Benchmark Target | Task Type | Manipulated Object | Distractors / Articulation | Waypoints | Objective |
 |---|---|---|---|---|---|
-| **Scene 1: Pick & Place** | `pick_and_place` | $5\times 5\times 5\,\text{cm}$ Red Cube | Table, $\varnothing 8\times 1\,\text{cm}$ Wooden Coaster | 7 Waypoints | Grasp cube at $(15, 0)\,\text{cm}$, lift $14\,\text{cm}$, place on coaster at $(-15, 10)\,\text{cm}$ |
-| **Scene 2: Push Obstacle** | `push_to_target` | $\varnothing 4\times 8\,\text{cm}$ Blue Cylinder | $6\times 6\times 12\,\text{cm}$ Metal Box, Rubber Marker | 6 Waypoints | Pre-pose, navigate around metal obstacle, push cylinder to target marker |
-| **Scene 3: Articulated Drawer** | `articulate_joint` | $20\times 1\times 12\,\text{cm}$ Drawer Panel | $24\times 20\times 16\,\text{cm}$ Cabinet, Prismatic Slide | 5 Waypoints | Approach handle, hook gripper, pull drawer open $10\,\text{cm}$ along $-Y$ axis |
-| **Scene 4: Multi-Object Stacking** | `multi_stack` | 3 Geometric Objects (Cube / Prism) | Tabletop workspace | 16 Waypoints | Order objects by CoM stability, grasp, lift, and stack sequentially into a stable tower |
+| **Scene 1: Pick & Place** *(Golden Preset)* | `pick_and_place` | $5\times 5\times 5\,\text{cm}$ Red Cube | Optical Breadboard, $\varnothing 8\times 1\,\text{cm}$ Wooden Coaster | 7 Waypoints | Grasp cube at $(15, 0)\,\text{cm}$, lift $14\,\text{cm}$, place on coaster at $(-15, 10)\,\text{cm}$ |
+| **Scene 2: Push Obstacle** *(Golden Preset)* | `push_to_target` | $\varnothing 4\times 8\,\text{cm}$ Blue Cylinder | $6\times 6\times 12\,\text{cm}$ Metal Box, Rubber Marker | 6 Waypoints | Pre-pose, navigate around metal obstacle, push cylinder to target marker |
+| **Scene 3: Articulated Drawer** *(Golden Preset)* | `articulate_joint` | $20\times 1\times 12\,\text{cm}$ Drawer Panel | $24\times 20\times 16\,\text{cm}$ Cabinet, Prismatic Slide | 5 Waypoints | Approach handle, hook gripper, pull drawer open $10\,\text{cm}$ along $-Y$ axis |
+| **Multi-Object Stacking** *(Prompt-Driven)* | `multi_stack` | 3 Geometric Objects (Cube / Prism) | Tabletop workspace | 16 Waypoints | Order objects by CoM stability, grasp, lift, and stack sequentially into a stable tower |
 
 ---
 
-## 1-Click Exported Gymnasium Package
+## Direct Gymnasium Package Export
 
-Clicking **Export Gym Package** in Studio 2.0 generates an isolated, self-contained Python package:
+Clicking **Export Gym (.zip)** in Studio 2.0 generates a self-contained Python package with all Franka Emika Panda meshes bundled for offline execution:
 
 ```
-WorldForge-scene1_pick_place-v0/
-├── environment.xml      # Compiled MuJoCo 3.17 MJCF with geometries, contacts, mocap weld
+worldforge_scene1_pick_place_gym_pkg.zip (root: scene1_pick_place/)
+├── assets/              # Bundled Franka Emika Panda OBJ/STL visual & collision meshes (67 files)
+├── environment.xml      # Compiled MuJoCo 3.17 MJCF with 7-DoF Panda arm & scene objects
 ├── scene_graph.json     # Declarative SceneGraph specification
-├── reward_code.py       # Standalone dense reward function (works with dicts & Pydantic)
-├── run_standalone.py    # Gymnasium environment wrapper + test rollout script
+├── reward_code.py       # Standalone dense reward function (includes any self-healed patch)
+├── run_standalone.py    # Self-contained Gymnasium env (6D DLS IK) + test rollout script
 ├── requirements.txt     # Minimal dependencies (mujoco, gymnasium, numpy)
 └── README.md            # Quickstart documentation & sample usage
 ```
@@ -159,7 +162,7 @@ import gymnasium as gym
 import run_standalone  # Auto-registers WorldForge-{scene_id}-v0
 
 # Initialize environment with optional reset domain randomization
-env = gym.make("WorldForge-scene1_pick_place-v0", randomize_reset=True)
+env = gym.make("WorldForge-pick_place_cube-v0", randomize_reset=True)
 obs, info = env.reset(seed=42)
 
 for step in range(400):
@@ -189,45 +192,48 @@ WorldForge-RL/
 │   └── assets/                         # Studio 2.0 screenshots & walkthrough visual assets
 ├── src/
 │   ├── api/
-│   │   └── server.py                   # FastAPI REST, SSE streaming & live MuJoCo 3.17 simulation
+│   │   └── server.py                   # FastAPI REST, SSE streaming, session LRU & Gym ZIP export
 │   ├── pipeline.py                     # 8-Stage end-to-end master orchestrator
 │   ├── schema/
 │   │   └── scene_graph.py              # Pydantic V2 models, physical grounding & validation
 │   ├── perception/
 │   │   ├── sam_tracker.py              # SAM 3.1 4-tier tracking & 4px boundary erosion
-│   │   ├── lift_3d.py                  # A4 solvePnP calibration, RANSAC table & ray-plane lifting
+│   │   ├── lift_3d.py                  # A4 solvePnP calibration, RANSAC table & SVD axis fitting
 │   │   └── spark_reasoner.py           # Baseten Muse Spark reasoner & CoM stability logic
 │   ├── compiler/
-│   │   ├── mjcf_builder.py             # Deterministic SceneGraph -> MuJoCo 3.17 MJCF compiler
-│   │   ├── base_env.py                 # WorldForgeEnv (Gymnasium 4-DoF Cartesian Mocap Env)
+│   │   ├── assets/franka_panda/        # Vendored Apache-2.0 Menagerie Franka Emika Panda MJCF & meshes
+│   │   ├── mjcf_builder.py             # Deterministic SceneGraph + Franka Panda MJCF compiler
+│   │   ├── base_env.py                 # WorldForgeEnv (4-DoF Cartesian DLS IK over 7-DoF Panda)
 │   │   └── generated_reward.py         # Modular multi-stage dense rewards & settlement checks
 │   ├── validation/
 │   │   ├── gates.py                    # Physics Validation Gates 1–5
-│   │   ├── ppo_runner.py               # ResidualOracleEnv, SB3 PPO trainer & 8-checkpoint curve
-│   │   └── repair_loop.py              # AST sandbox, SIGALRM/subprocess timeout & self-healing
+│   │   ├── ppo_runner.py               # ResidualOracleEnv, SB3 PPO trainer & evaluation curves
+│   │   └── repair_loop.py              # AST sandbox, subprocess smoke test & 4-try self-healing
 │   ├── render_diff/
-│   │   └── mask_iou.py                 # Offscreen MuJoCo rendering, Mask IoU & visual overlays
+│   │   └── mask_iou.py                 # Arm-excluded offscreen MuJoCo rendering & Mask IoU fitting
 │   └── sandbox/
-│       └── modal_executor.py           # Modal cloud runner & micro-budget accounting ($30 grant)
+│       └── modal_executor.py           # Modal cloud runner & cost accounting
 ├── frontend/                           # Studio 2.0 cockpit (React 19, Vite, Tailwind, Three.js)
-│   ├── src/
-│   │   ├── App.tsx                     # 3-Pane Studio dashboard & telemetry viewer
-│   │   ├── components/
-│   │   │   └── SceneCanvas.tsx         # Interactive Three.js WebGL PBR stage with 4-DoF jogging
-│   │   └── engine/
-│   │       └── worldforge.ts           # Typed API engine client (backend-driven simulation)
+│   ├── public/assets/franka_panda/
+│   │   └── panda.glb                   # Pre-baked multi-material Franka Panda PBR arm GLB
+│   └── src/
+│       ├── App.tsx                     # 3-Pane Studio cockpit & pipeline telemetry viewer
+│       ├── components/
+│       │   └── SceneCanvas.tsx         # Interactive Three.js WebGL optical breadboard & Panda arm
+│       └── engine/
+│           └── worldforge.ts           # Unified API/SSE client, MATERIAL_DB & SimState contract
 ├── outputs/                            # Rollout MP4s, masks, and render-diff comparison assets
 ├── scripts/
 │   ├── generate_previews.py            # Headless asset regeneration for golden scenes
-│   └── e2e_verify.cjs                  # Headless Puppeteer end-to-end frontend verification
+│   └── e2e_verify.cjs                  # Headless Playwright browser end-to-end verification
 ├── Dockerfile                          # Multi-stage production container (Node 20 + Python 3.12 + uv)
-├── docker-compose.yml                  # Docker Compose stack with volume mounts & healthcheck
+├── docker-compose.yml                  # Docker Compose stack (EGL default, volume mounts & healthcheck)
 ├── requirements.txt                    # Top-level Python dependency specification
-├── requirements.lock                   # Deterministic hermetic lockfile (compiled via uv)
+├── requirements.lock                   # Hermetic lockfile (compiled via uv)
 ├── run_demo.py                         # Unified launcher for FastAPI backend + Vite frontend
 ├── start_studio.ps1                    # Native Windows PowerShell one-click launcher
 └── tests/
-    ├── test_phase1.py                  # Phase 1: Schema, MJCF Builder, Base Environment
+    ├── test_phase1.py                  # Phase 1: Schema, Franka MJCF Builder, Jacobian IK BaseEnv
     ├── test_phase2.py                  # Phase 2: Dense Rewards, Gates 1–5, Self-Healing, AST Sandbox
     ├── test_phase3.py                  # Phase 3: SAM 3.1 Tracking, A4 solvePnP, 3D Lifting, SVD Axis
     ├── test_phase4.py                  # Phase 4: Render + Diff Mask IoU, Modal Sandbox Accounting
@@ -245,7 +251,7 @@ WorldForge-RL/
 
 ### 1. Environment Setup
 
-#### Option A: Fast Setup with Astral `uv` (Recommended)
+#### Option A: Setup with `uv` (Recommended)
 ```bash
 # Clone the repository
 git clone https://github.com/syed-mohsin-s/WorldForge.git
@@ -259,7 +265,7 @@ uv venv .venv
 source .venv/bin/activate
 
 # Install deterministic dependencies
-uv pip sync --torch-backend cpu requirements.lock
+uv pip sync requirements.lock
 ```
 
 #### Option B: Standard Python `venv` + `pip`
@@ -282,18 +288,23 @@ Create a `.env` file from `.env.example`:
 cp .env.example .env
 ```
 
-Edit `.env` with your API credentials (all features cleanly fall back to deterministic local physics if keys are not set):
+Edit `.env` with your API credentials (all components fall back to deterministic local heuristics and offline execution if keys are not set):
 
 ```env
-# Baseten Hackathon Inference ($100 Grant)
+# Baseten Inference API
 BASETEN_API_KEY="your_baseten_api_key_here"
 BASETEN_BASE_URL="https://inference.baseten.co/v1"
+BASETEN_MODEL="meta-models/muse-spark-open-1026"
 
-# Meta Model API ($150 Grant)
+# Meta Model API
 META_API_KEY="your_meta_api_key_here"
 META_SAM_API_URL=""
 
-# Modal Cloud Sandbox ($30 Grant)
+# SAM 3.1 Custom / Local Endpoints
+SAM31_ENDPOINT_URL=""
+SAM31_LOCAL_HF="false"
+
+# Modal Cloud Sandbox
 MODAL_TOKEN_ID=""
 MODAL_TOKEN_SECRET=""
 ```
@@ -303,13 +314,14 @@ MODAL_TOKEN_SECRET=""
 ```bash
 cd frontend
 npm install
+npm run lint
 npm run build
 cd ..
 ```
 
 ### 4. Launch WorldForge Studio 2.0
 
-Run the combined backend and frontend servers with one command:
+Run the combined backend and frontend servers:
 
 ```bash
 # Cross-platform launcher:
@@ -327,18 +339,18 @@ Once started:
 
 ## Verification & Testing
 
-The comprehensive test suite covers all 5 phases of the system with **102 integration and unit tests**:
+The test suite covers all 5 phases of the system with **115 integration and unit tests**:
 
 ```bash
 # Run the complete test suite:
 pytest tests/ -v
 
 # Run specific phase tests:
-pytest tests/test_phase1.py -v   # Schema & MJCF Builder
-pytest tests/test_phase2.py -v   # Physics Gates & Self-Healing Loop
+pytest tests/test_phase1.py -v   # Schema, Franka Panda MJCF Builder & DLS IK BaseEnv
+pytest tests/test_phase2.py -v   # Physics Gates, AST Sandbox & Self-Healing Loop
 pytest tests/test_phase3.py -v   # SAM 3.1 & 3D Metric Lifting
 pytest tests/test_phase4.py -v   # Render + Diff & Modal Sandbox
-pytest tests/test_phase5.py -v   # Baseten Reasoner & API Endpoints
+pytest tests/test_phase5.py -v   # Baseten Reasoner, SSE Streaming & API Endpoints
 ```
 
 ### Headless Browser End-to-End Verification
@@ -350,7 +362,7 @@ node scripts/e2e_verify.cjs
 
 ## Docker Deployment
 
-WorldForge includes a production-ready, multi-stage Dockerfile with headless OSMesa rendering:
+WorldForge includes a multi-stage Dockerfile with headless EGL rendering (with automatic OSMesa fallback):
 
 ```bash
 # Build and start via Docker Compose:
@@ -364,4 +376,4 @@ docker compose up -d
 
 ## License
 
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details. Vendored Google DeepMind MuJoCo Menagerie Franka Emika Panda model assets under [src/compiler/assets/franka_panda/](src/compiler/assets/franka_panda/LICENSE) remain licensed under the Apache-2.0 License.

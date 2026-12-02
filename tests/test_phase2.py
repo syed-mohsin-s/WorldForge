@@ -93,6 +93,19 @@ class TestGate2StaticEquilibrium:
         result = suite._gate_2()
         assert result["passed"], f"Gate 2 failed: {result}"
 
+    def test_gate2_checks_manipulated_free_object(self) -> None:
+        """Gate 2 must check free-joint manipulated objects (not skip them into an empty resting_ids list)."""
+        scene = _load_scene("scene1_pick_place.json")
+        # Drop red_cube from z=2.0m so it is still falling after the 25-step (0.5s) settle phase
+        floating = scene.model_copy(deep=True)
+        for obj in floating.objects:
+            if obj.id == "red_cube":
+                obj.position = (obj.position[0], obj.position[1], 2.0)
+        suite = ValidationSuite(floating)
+        result = suite._gate_2()
+        assert not result["passed"]
+        assert "red_cube" in result["reason"]
+
 
 class TestGate3RewardVariance:
     @pytest.mark.parametrize("scene_file", GOLDEN_SCENES)
@@ -102,6 +115,7 @@ class TestGate3RewardVariance:
         result = suite._gate_3()
         assert result["passed"], f"Gate 3 failed: {result}"
         assert result["reward_std"] > 1e-4
+        assert "mean_step_random_return" in result
 
 
 class TestGate4WaypointOracle:
@@ -228,6 +242,66 @@ class TestRepairLoop:
         assert result.success
         assert result.attempts == 1
         assert len(result.repairs_applied) == 0
+
+    def test_sandbox_allows_str_and_value_error_and_blocks_builtins_and_timeout(self) -> None:
+        """Verify str() & ValueError/ZeroDivisionError smoke checks work, builtins name is blocked, and _TimeoutRewardWrapper latches."""
+        import time
+        from src.validation.repair_loop import _TimeoutRewardWrapper
+
+        fn, _ = _compile_safe_reward_fn(
+            "def compute_reward(model, data, scene):\n"
+            "    tag = str(scene.task.task_type)\n"
+            "    bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'red_cube')\n"
+            "    # Trigger ValueError in subprocess dummy check (where qpos is zeros) without using ast.Raise\n"
+            "    _dom = math.acos(2.0) if float(np.linalg.norm(data.qpos[:2])) == 0.0 else 0.0\n"
+            "    d = float(np.linalg.norm(data.xpos[bid] - data.site_xpos[0])) + _dom\n"
+            "    return 1.0 / max(d, 1e-3), False, {'tag': tag}\n"
+        )
+        assert callable(fn)
+
+        with pytest.raises(ValueError):
+            _compile_safe_reward_fn(
+                "def compute_reward(model, data, scene):\n"
+                "    return float(bool(builtins)), False, {}\n"
+            )
+
+        def _slow_fn(m, d, s):
+            time.sleep(0.25)
+            return 1.0, False, {}
+
+        wrapped = _TimeoutRewardWrapper(_slow_fn, timeout=0.05)
+        r1, t1, info1 = wrapped(None, None, None)
+        assert r1 == -1.0 and t1 is False and info1.get("timeout") is True
+        r2, t2, info2 = wrapped(None, None, None)
+        assert r2 == -1.0 and t2 is False and info2.get("timeout") is True
+
+    def test_repair_loop_handles_gate4_and_emits_attempt_events(self) -> None:
+        """Verify Gate 4 failure triggers repair/restoration and invokes on_attempt_event."""
+        import mujoco as _mj
+        scene = _load_scene("scene1_pick_place.json")
+        events: list[dict] = []
+
+        # High-variance step noise driven by moving arm state so Gate 3 passes,
+        # while staying near -5.0/step with terminated=False so Gate 4 fails.
+        def _non_solvable_reward(model, data, sg):
+            sid = _mj.mj_name2id(model, _mj.mjtObj.mjOBJ_SITE, "ee_site")
+            p = data.site_xpos[sid] if sid >= 0 else data.qpos[:3]
+            d = float(np.linalg.norm(p))
+            return -5.0 + 0.5 * math.sin(d * 20.0 + float(data.qpos[0]) * 10.0), False, {}
+
+        result = run_self_healing_loop(
+            scene,
+            max_tries=4,
+            use_live_llm=False,
+            reward_fn_override=_non_solvable_reward,
+            run_gate5=False,
+            pricing_tier="contributor",
+            on_attempt_event=events.append,
+        )
+        assert result.success
+        assert result.attempts >= 2
+        assert result.cost_tracker.pricing_tier == "contributor"
+        assert len(events) >= 1 and events[0]["failed_gate"] == 4
 
 
 class TestFullSuiteGates1to4:

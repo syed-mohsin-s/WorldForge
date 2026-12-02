@@ -126,7 +126,7 @@ def evaluate_and_align_sim(
     def _render_scene(sg: SceneGraph) -> tuple[dict[str, np.ndarray], np.ndarray]:
         env = WorldForgeEnv(sg, render_mode="rgb_array")
         env.reset(seed=42)
-        rgb = env.render_camera()
+        rgb = env.render_camera(hide_robot=True)
 
         masks: dict[str, np.ndarray] = {}
         if use_sam_resegment:
@@ -143,9 +143,13 @@ def evaluate_and_align_sim(
                 for track in res.tracks:
                     masks[track.object_id] = track.frame0_mask
         else:
+            vopt = mujoco.MjvOption()
+            vopt.geomgroup[2] = 0
+            vopt.geomgroup[3] = 0
+            vopt.sitegroup[:] = 0
             renderer = mujoco.Renderer(env.model, height=h, width=w)
             renderer.enable_segmentation_rendering()
-            renderer.update_scene(env.data, camera="render_cam")
+            renderer.update_scene(env.data, camera="render_cam", scene_option=vopt)
             seg = renderer.render()[:, :, 0]
             for obj_id in target_masks:
                 gid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, f"{obj_id}_geom")
@@ -177,9 +181,17 @@ def evaluate_and_align_sim(
     R_cam, _ = derive_camera_extrinsics(current_scene.camera)
     Z_approx = float(np.linalg.norm(np.array(current_scene.camera.pos) - np.array(current_scene.camera.lookat)))
 
-    max_target_area = max((int(np.sum(m)) for m in target_masks.values()), default=0)
+    static_or_cab = {
+        o.id for o in current_scene.objects if o.is_static or "cabinet" in o.id.lower()
+    }
+    dynamic_areas = [
+        int(np.sum(m))
+        for k, m in target_masks.items()
+        if k not in static_or_cab and "cabinet" not in k.lower()
+    ]
+    max_dynamic_area = max(dynamic_areas, default=0)
     is_closeup_or_multistack = (
-        current_scene.task.task_type == "multi_stack" or max_target_area > 8000
+        current_scene.task.task_type == "multi_stack" or max_dynamic_area > 8000
     )
 
     if initial_mean_iou < refine_if_below and not is_closeup_or_multistack:
@@ -219,7 +231,12 @@ def evaluate_and_align_sim(
                 s_factor = float(np.clip(np.sqrt(area_ratio), 0.8, 1.25))
                 obj_node.size = [float(s * (1.0 + 0.6 * (s_factor - 1.0))) for s in obj_node.size]
 
-                half_h = obj_node.size[2] if obj_node.primitive == "box" else obj_node.size[1]
+                if obj_node.primitive == "box":
+                    half_h = obj_node.size[2]
+                elif obj_node.primitive == "cylinder":
+                    half_h = obj_node.size[1]
+                else:
+                    half_h = obj_node.size[0]
                 new_z = current_scene.table_z + half_h + 0.001
 
                 obj_node.position = (new_x, new_y, new_z)

@@ -4,20 +4,29 @@ Design notes
 ------------
 * Coordinate frame: MuJoCo world-Z is up. The tabletop is a plane geom at
   ``z = scene.table_z``.
-* Gripper control: a ``<body mocap="true">`` named ``ee_mocap`` is welded to
-  ``gripper_base`` via an equality constraint. The weld's ``solref="0.01 1"``
-  gives a stiff-but-damped spring so the gripper tracks the mocap target
-  without exciting the contact solver.
-* Gripper fingers: mounted at ``y = ∓0.005`` with half-thickness ``0.005`` and
-  slide range ``[0, 0.04]`` along ``∓Y``, so ``ctrl = 0`` closes the inner
-  finger pads completely flush (0.0 cm gap) and ``ctrl = 0.04`` opens them to
-  an 8.0 cm span.
+* Robotic arm: Standard NVIDIA / Isaac Lab manipulation embodiment — 7-DoF
+  Franka Emika Panda arm + 2-finger parallel-jaw Franka Hand (vendored from
+  Google DeepMind MuJoCo Menagerie ``franka_emika_panda``, Apache-2.0).
+  Mounted at ``(0.0, 0.46, scene.table_z)`` facing ``-Y`` over the tabletop
+  (``quat="0.7071068 0 0 -0.7071068"``) with gravity compensation
+  (``gravcomp="1"``), joint position actuators ``actuator1..actuator7``,
+  independent finger position actuators ``finger_actuator_1/2``, and TCP grasp
+  site ``ee_site`` at ``pos="0 0 0.092"`` on ``hand``.
+* Visual/collision groups: Panda visual meshes live in ``group="2"`` and
+  collision geoms + ``ee_site`` live in ``group="3"`` (with ``contype="0"
+  conaffinity="1"`` on hand/finger pads so the arm collides with table/objects
+  without self-collision or finger-on-finger chatter). Frame 0 perception and
+  Stage 8 Render+Diff hide ``group="2"`` and sites so the arm never occludes
+  tabletop objects.
 """
 
 from __future__ import annotations
 
+import copy
+import math
 import random
 import xml.etree.ElementTree as ET
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,28 +36,81 @@ if TYPE_CHECKING:
     from src.schema.scene_graph import SceneGraph
 
 _MATERIALS_PATH = Path(__file__).resolve().parents[2] / "configs" / "materials.yaml"
+PANDA_DIR = Path(__file__).resolve().parent / "assets" / "franka_panda"
+PANDA_ASSETS_DIR = PANDA_DIR / "assets"
+_PANDA_MJX_XML = PANDA_DIR / "mjx_panda.xml"
+
+PANDA_BODY_NAMES: tuple[str, ...] = (
+    "link0",
+    "link1",
+    "link2",
+    "link3",
+    "link4",
+    "link5",
+    "link6",
+    "link7",
+    "hand",
+    "left_finger",
+    "right_finger",
+)
+
+PANDA_JOINT_NAMES: tuple[str, ...] = (
+    "joint1",
+    "joint2",
+    "joint3",
+    "joint4",
+    "joint5",
+    "joint6",
+    "joint7",
+    "finger_joint1",
+    "finger_joint2",
+)
+
+
+def get_panda_assets_dir() -> Path:
+    """Return the local directory containing vendored Franka Panda mesh assets."""
+    return PANDA_ASSETS_DIR
 
 
 def _load_materials() -> dict:
-    with open(_MATERIALS_PATH) as f:
+    with open(_MATERIALS_PATH, encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+@lru_cache(maxsize=1)
+def _load_panda_template_xml() -> str:
+    return _PANDA_MJX_XML.read_text(encoding="utf-8")
 
 
 def compile_scene_to_mjcf(
     scene: "SceneGraph",
     randomize: bool = False,
     seed: int | None = None,
+    panda_meshdir: str | None = None,
 ) -> str:
     """Compile a validated ``SceneGraph`` into a MuJoCo 3.x XML string."""
     if seed is not None:
         random.seed(seed)
 
     mat_db = _load_materials()
+    panda_root = ET.fromstring(_load_panda_template_xml())
+
+    resolved_meshdir = (
+        panda_meshdir
+        if panda_meshdir is not None
+        else PANDA_ASSETS_DIR.resolve().as_posix()
+    )
 
     root = ET.Element("mujoco", model=f"worldforge_{scene.scene_id}")
 
     # ── compiler & option ──────────────────────────────────────────────
-    ET.SubElement(root, "compiler", angle="radian", autolimits="true")
+    ET.SubElement(
+        root,
+        "compiler",
+        angle="radian",
+        meshdir=resolved_meshdir,
+        autolimits="true",
+    )
     ET.SubElement(
         root,
         "option",
@@ -72,18 +134,24 @@ def compile_scene_to_mjcf(
         solimp="0.9 0.95 0.001 0.5 2",
     )
     ET.SubElement(default, "joint", damping="0.5")
-    gripper_cls = ET.SubElement(default, "default", **{"class": "gripper"})
-    ET.SubElement(
-        gripper_cls,
-        "geom",
-        condim="4",
-        friction="2.0 0.05 0.01",
-        rgba="0.3 0.3 0.3 1",
-    )
 
-    # ── assets (materials) ────────────────────────────────────────────
+    panda_default = panda_root.find("default")
+    if panda_default is not None:
+        panda_cls = copy.deepcopy(panda_default.find("default"))
+        if panda_cls is not None:
+            _configure_panda_defaults(panda_cls)
+            default.append(panda_cls)
+
+    # ── assets (materials + Franka Panda meshes) ──────────────────────
     asset = ET.SubElement(root, "asset")
-    used_materials: set[str] = set()
+    panda_asset = panda_root.find("asset")
+    if panda_asset is not None:
+        for child in panda_asset:
+            asset.append(copy.deepcopy(child))
+
+    used_materials: set[str] = {
+        m.get("name", "") for m in asset.findall("material") if m.get("name")
+    }
     for obj in scene.objects:
         mat_name = obj.material
         if mat_name in used_materials:
@@ -99,7 +167,6 @@ def compile_scene_to_mjcf(
             specular="0.3",
             shininess="0.3",
         )
-    # Table material
     ET.SubElement(
         asset,
         "material",
@@ -108,7 +175,6 @@ def compile_scene_to_mjcf(
         specular="0.1",
         shininess="0.1",
     )
-    # Target marker material
     ET.SubElement(
         asset,
         "material",
@@ -119,7 +185,6 @@ def compile_scene_to_mjcf(
     # ── worldbody ─────────────────────────────────────────────────────
     worldbody = ET.SubElement(root, "worldbody")
 
-    # Light
     ET.SubElement(
         worldbody,
         "light",
@@ -129,7 +194,6 @@ def compile_scene_to_mjcf(
         directional="true",
     )
 
-    # Camera
     cam = scene.camera
     ET.SubElement(
         worldbody,
@@ -140,7 +204,6 @@ def compile_scene_to_mjcf(
         fovy=str(cam.fovy),
     )
 
-    # Table plane
     ET.SubElement(
         worldbody,
         "geom",
@@ -227,6 +290,7 @@ def compile_scene_to_mjcf(
             pos="0 0 0",
             size="0.005",
             rgba="1 0 0 0.5",
+            group="3",
         )
 
         for child in children.get(obj.id, []):
@@ -239,7 +303,6 @@ def compile_scene_to_mjcf(
         unreached = [o.id for o in scene.objects if o.id not in visited_ids]
         raise ValueError(f"Cyclic or disconnected parent_id hierarchy for objects: {unreached}")
 
-    # ── target site ───────────────────────────────────────────────────
     if scene.task.target_position is not None:
         ET.SubElement(
             worldbody,
@@ -249,151 +312,147 @@ def compile_scene_to_mjcf(
             size="0.015",
             rgba="0 1 0 0.6",
             type="sphere",
+            group="3",
         )
 
-    # ── mocap gripper ─────────────────────────────────────────────────
-    _build_gripper(worldbody)
+    # ── Franka Emika Panda 7-DoF arm + Franka Hand ────────────────────
+    _build_franka_panda(worldbody, panda_root, scene.table_z)
 
-    # ── equality constraints ──────────────────────────────────────────
-    equality = ET.SubElement(root, "equality")
-    ET.SubElement(
-        equality,
-        "weld",
-        body1="ee_mocap",
-        body2="gripper_base",
-        solref="0.01 1",
-        solimp="0.9 0.95 0.001 0.5 2",
-    )
+    # ── actuators (7 arm position + 2 independent finger position) ─────
+    _build_panda_actuators(root)
 
-    # ── actuators ─────────────────────────────────────────────────────
-    actuator = ET.SubElement(root, "actuator")
-    ET.SubElement(
-        actuator,
-        "position",
-        name="finger_actuator",
-        joint="finger_joint_L",
-        ctrlrange="0 0.04",
-        kp="300",
-    )
-    ET.SubElement(
-        actuator,
-        "position",
-        name="finger_actuator_R",
-        joint="finger_joint_R",
-        ctrlrange="0 0.04",
-        kp="300",
-    )
+    # ── contact exclusions ────────────────────────────────────────────
+    panda_contact = panda_root.find("contact")
+    if panda_contact is not None:
+        root.append(copy.deepcopy(panda_contact))
 
     ET.indent(root, space="  ")
     return ET.tostring(root, encoding="unicode", xml_declaration=True)
 
 
-def _build_gripper(worldbody: ET.Element) -> None:
-    """Add a two-finger parallel-jaw gripper driven by mocap weld.
+def _configure_panda_defaults(panda_cls: ET.Element) -> None:
+    """Tune Menagerie Franka Panda pad collisions for high-friction tabletop grasping."""
+    for dcls in panda_cls.iter("default"):
+        if dcls.get("class") == "primitive_collision":
+            for child in list(dcls):
+                dcls.remove(child)
+            pad4 = ET.SubElement(dcls, "default", **{"class": "fingertip_pad_collision_4"})
+            ET.SubElement(
+                pad4,
+                "geom",
+                type="box",
+                size="0.011 0.004 0.020",
+                pos="0 0.004 0.036",
+                contype="0",
+                conaffinity="1",
+                condim="4",
+                friction="2.5 0.05 0.01",
+                solref="0.008 1",
+                solimp="0.95 0.99 0.001 0.5 2",
+            )
+            for idx in (1, 2, 3):
+                dummy = ET.SubElement(dcls, "default", **{"class": f"fingertip_pad_collision_{idx}"})
+                ET.SubElement(
+                    dummy,
+                    "geom",
+                    type="box",
+                    size="0.001 0.001 0.001",
+                    contype="0",
+                    conaffinity="0",
+                )
 
-    Fingers are mounted at y = ∓0.005 with half-thickness 0.005 so ctrl=0
-    closes the inner finger surfaces flush at y=0 (zero dead-zone gap) and
-    ctrl=0.04 opens them to an 8.0 cm span.
-    """
-    mocap = ET.SubElement(
-        worldbody,
-        "body",
-        name="ee_mocap",
-        mocap="true",
-        pos="0 0 0.25",
-        quat="1 0 0 0",
-    )
-    ET.SubElement(
-        mocap,
-        "geom",
-        name="ee_mocap_vis",
-        type="box",
-        size="0.01 0.01 0.01",
-        rgba="0.9 0.1 0.1 0.3",
-        contype="0",
-        conaffinity="0",
-    )
 
-    gripper_base = ET.SubElement(
-        worldbody,
-        "body",
-        name="gripper_base",
-        pos="0 0 0.25",
-        quat="1 0 0 0",
-    )
-    ET.SubElement(gripper_base, "freejoint", name="gripper_free")
-    ET.SubElement(
-        gripper_base,
-        "geom",
-        name="gripper_base_geom",
-        type="box",
-        size="0.03 0.02 0.015",
-        rgba="0.3 0.3 0.3 1",
-        mass="0.2",
-        **{"class": "gripper"},
-    )
-    ET.SubElement(
-        gripper_base,
-        "inertial",
-        pos="0 0 0",
-        mass="0.4",
-        diaginertia="0.001 0.001 0.001",
-    )
+def _build_franka_panda(worldbody: ET.Element, panda_root: ET.Element, table_z: float) -> None:
+    """Attach the 7-DoF Franka Emika Panda arm behind the tabletop facing -Y."""
+    template_wb = panda_root.find("worldbody")
+    if template_wb is None:
+        raise ValueError("Franka Panda template XML missing <worldbody>")
+    template_link0 = template_wb.find("body")
+    if template_link0 is None:
+        raise ValueError("Franka Panda template XML missing link0 <body>")
 
-    # Left finger (mounted at y = -0.005 so inner pad touches y = 0 when closed)
-    finger_l = ET.SubElement(
-        gripper_base,
-        "body",
-        name="finger_L",
-        pos="0 -0.005 -0.02",
-    )
-    ET.SubElement(
-        finger_l,
-        "joint",
-        name="finger_joint_L",
-        type="slide",
-        axis="0 -1 0",
-        damping="12",
-        range="0 0.04",
-        limited="true",
-    )
-    ET.SubElement(
-        finger_l,
-        "geom",
-        name="finger_L_geom",
-        type="box",
-        size="0.012 0.005 0.03",
-        rgba="0.4 0.4 0.4 1",
-        mass="0.05",
-        **{"class": "gripper"},
-    )
+    link0 = copy.deepcopy(template_link0)
+    link0.set("pos", f"0.0 0.46 {table_z}")
+    link0.set("quat", "0.7071068 0 0 -0.7071068")
 
-    # Right finger (mirror at y = +0.005)
-    finger_r = ET.SubElement(
-        gripper_base,
-        "body",
-        name="finger_R",
-        pos="0 0.005 -0.02",
+    for body in link0.iter("body"):
+        bname = body.get("name", "")
+        if bname != "link0":
+            body.set("gravcomp", "1")
+        if bname == "hand":
+            for geom in body.findall("geom"):
+                if geom.get("name") == "hand_capsule":
+                    geom.set("type", "box")
+                    geom.set("size", "0.025 0.085 0.020")
+                    geom.set("pos", "0 0 0.025")
+                    geom.set("quat", "1 0 0 0")
+                    geom.set("contype", "0")
+                    geom.set("conaffinity", "1")
+        if bname in ("left_finger", "right_finger"):
+            for geom in body.findall("geom"):
+                if geom.get("class") == "collision":
+                    geom.set("contype", "0")
+                    geom.set("conaffinity", "0")
+
+    for jnt in link0.iter("joint"):
+        jname = jnt.get("name", "")
+        if jname.startswith("joint"):
+            idx = int(jname[-1])
+            jnt.set("damping", "5" if idx <= 4 else "2")
+
+    for site in link0.iter("site"):
+        if site.get("name") == "gripper":
+            site.set("name", "ee_site")
+            site.set("pos", "0 0 0.092")
+            site.set("size", "0.005")
+            site.set("group", "3")
+
+    worldbody.append(link0)
+
+
+def _build_panda_actuators(root: ET.Element) -> None:
+    """Add crisp PD position actuators for all 7 arm joints and 2 finger joints."""
+    actuator = ET.SubElement(root, "actuator")
+    arm_gains = (
+        (1, 2500, 90, "-2.8973 2.8973", "-87 87"),
+        (2, 2500, 90, "-1.7628 1.7628", "-87 87"),
+        (3, 2000, 70, "-2.8973 2.8973", "-87 87"),
+        (4, 2000, 70, "-3.0718 -0.0698", "-87 87"),
+        (5, 1000, 35, "-2.8973 2.8973", "-20 20"),
+        (6, 1000, 35, "-0.0175 3.7525", "-20 20"),
+        (7, 1000, 35, "-2.8973 2.8973", "-20 20"),
+    )
+    for idx, kp, kv, ctrlrange, forcerange in arm_gains:
+        ET.SubElement(
+            actuator,
+            "position",
+            name=f"actuator{idx}",
+            joint=f"joint{idx}",
+            kp=str(kp),
+            kv=str(kv),
+            ctrlrange=ctrlrange,
+            forcerange=forcerange,
+        )
+
+    ET.SubElement(
+        actuator,
+        "position",
+        name="finger_actuator_1",
+        joint="finger_joint1",
+        kp="600",
+        kv="20",
+        ctrlrange="0 0.04",
+        forcerange="-150 150",
     )
     ET.SubElement(
-        finger_r,
-        "joint",
-        name="finger_joint_R",
-        type="slide",
-        axis="0 1 0",
-        damping="12",
-        range="0 0.04",
-        limited="true",
-    )
-    ET.SubElement(
-        finger_r,
-        "geom",
-        name="finger_R_geom",
-        type="box",
-        size="0.012 0.005 0.03",
-        rgba="0.4 0.4 0.4 1",
-        mass="0.05",
-        **{"class": "gripper"},
+        actuator,
+        "position",
+        name="finger_actuator_2",
+        joint="finger_joint2",
+        kp="600",
+        kv="20",
+        ctrlrange="0 0.04",
+        forcerange="-150 150",
     )
 
 
@@ -410,8 +469,6 @@ def _camera_xyaxes(
     lookat: tuple[float, float, float],
 ) -> str:
     """Compute MuJoCo ``xyaxes`` from *pos* and *lookat*."""
-    import math
-
     fx = lookat[0] - pos[0]
     fy = lookat[1] - pos[1]
     fz = lookat[2] - pos[2]
@@ -441,10 +498,12 @@ class SceneCompiler:
         scene: "SceneGraph",
         randomize: bool = False,
         seed: int | None = None,
+        panda_meshdir: str | None = None,
     ) -> None:
         self.scene = scene
         self.randomize = randomize
         self.seed = seed
+        self.panda_meshdir = panda_meshdir
 
     def compile(self) -> str:
         """Compile the scene to a MuJoCo 3.x MJCF XML string."""
@@ -452,4 +511,5 @@ class SceneCompiler:
             self.scene,
             randomize=self.randomize,
             seed=self.seed,
+            panda_meshdir=self.panda_meshdir,
         )

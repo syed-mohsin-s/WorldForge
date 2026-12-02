@@ -14,6 +14,13 @@ from src.compiler.base_env import WorldForgeEnv
 from src.schema.scene_graph import SceneGraph
 
 
+def _get_env_ee_pos(env: Any) -> np.ndarray:
+    """Return live world [x, y, z] of the end-effector TCP across Panda IK or mocap envs."""
+    if hasattr(env, "get_ee_pos"):
+        return np.asarray(env.get_ee_pos(), dtype=np.float64)
+    return np.asarray(env.data.mocap_pos[0], dtype=np.float64).copy()
+
+
 class OracleController:
     """Deterministic proportional controller following scene waypoints."""
 
@@ -89,11 +96,11 @@ class OracleController:
         self.prev_grip_cmd = grip_cmd
         self.step_in_wp += 1
 
-        grip_pos = env.data.mocap_pos[0].copy()
+        grip_pos = _get_env_ee_pos(env)
         err = np.array([wx, wy, wz], dtype=np.float64) - grip_pos
         dist = float(np.linalg.norm(err))
 
-        if dist < 0.005 or self.step_in_wp >= 75:
+        if dist < 0.010 or self.step_in_wp >= 75:
             self.wp_idx += 1
             self.step_in_wp = 0
             if self.wp_idx >= len(self.waypoints):
@@ -296,9 +303,10 @@ def record_oracle_rollout(
     max_steps: int = 150,
     fps: int = 30,
     render_stride: int = 2,
+    reward_fn: Callable | None = None,
 ) -> str:
     """Record pure Waypoint Oracle baseline rollout video (MP4)."""
-    env = WorldForgeEnv(scene, render_mode="rgb_array")
+    env = WorldForgeEnv(scene, reward_fn=reward_fn, render_mode="rgb_array")
     controller = OracleController(scene.task.waypoints)
     obs, _ = env.reset(seed=42)
     frames: list[np.ndarray] = []

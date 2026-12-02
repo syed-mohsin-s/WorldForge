@@ -245,20 +245,30 @@ def _infer_joint_from_trajectory(
     if any(k in l_low for k in ("coaster", "marker", "cabinet", "obstacle", "target", "base", "keyboard", "chassis")):
         return "fixed", (0.0, 0.0, 1.0), None, False
 
-    if any(k in l_low for k in ("lid", "screen", "door", "cover", "flap")):
-        return "hinge", (1.0, 0.0, 0.0), (0.0, 2.094), True
-
-    if "drawer" in l_low:
-        return "slide", (0.0, -1.0, 0.0), (0.0, 0.15), (total_displacement < 0.015)
-
     if "handle" in l_low:
         return "fixed", (0.0, 0.0, 1.0), None, False
+
+    is_slide_candidate = any(k in l_low for k in ("drawer", "slide", "slider", "panel", "tray"))
+    is_hinge_candidate = any(k in l_low for k in ("lid", "screen", "door", "cover", "flap"))
 
     if total_displacement >= 0.015 and len(P) >= 3:
         centered = P - np.mean(P, axis=0)
         _, S, Vt = np.linalg.svd(centered, full_matrices=False)
         linearity = float(S[0] / (np.sum(S) + 1e-8))
-        if linearity > 0.85:
+        if is_hinge_candidate and not is_slide_candidate:
+            if len(Vt) >= 2:
+                normal = np.cross(Vt[0], Vt[1])
+                norm_n = float(np.linalg.norm(normal))
+                if norm_n > 1e-5:
+                    normal = normal / norm_n
+                    return (
+                        "hinge",
+                        (round(float(normal[0]), 3), round(float(normal[1]), 3), round(float(normal[2]), 3)),
+                        (0.0, 2.094),
+                        False,
+                    )
+            return "hinge", (1.0, 0.0, 0.0), (0.0, 2.094), True
+        if linearity > 0.85 and is_slide_candidate:
             direction = Vt[0]
             if np.dot(direction, P[-1] - P[0]) < 0:
                 direction = -direction
@@ -267,7 +277,13 @@ def _infer_joint_from_trajectory(
                 round(float(direction[1]), 3),
                 round(float(direction[2]), 3),
             )
-            return "slide", axis_tuple, (0.0, 0.15), False
+            return "slide", axis_tuple, (0.0, max(round(total_displacement * 1.2, 3), 0.15)), False
+
+    if is_hinge_candidate:
+        return "hinge", (1.0, 0.0, 0.0), (0.0, 2.094), True
+
+    if is_slide_candidate:
+        return "slide", (0.0, -1.0, 0.0), (0.0, 0.15), True
 
     return joint_type, joint_axis, joint_range, is_prior_guess
 
@@ -387,12 +403,12 @@ def _infer_hierarchies(objects: list[LiftedObject]) -> None:
     by_role: dict[str, LiftedObject] = {}
     for obj in objects:
         l_low = f"{obj.label} {obj.id}".lower()
-        if "cabinet" in l_low:
+        if "handle" in l_low:
+            by_role["handle"] = obj
+        elif "cabinet" in l_low:
             by_role["cabinet"] = obj
         elif "drawer" in l_low:
             by_role["drawer"] = obj
-        elif "handle" in l_low:
-            by_role["handle"] = obj
         elif any(k in l_low for k in ("screen", "lid", "laptop_screen", "laptop_lid")):
             by_role["lid"] = obj
         elif any(k in l_low for k in ("keyboard", "base", "laptop_base", "chassis")):
@@ -408,8 +424,9 @@ def _infer_hierarchies(objects: list[LiftedObject]) -> None:
         drawer.parent_id = cabinet.id
         drawer.is_static = False
         drawer.joint_type = "slide"
-        drawer.joint_axis = (0.0, -1.0, 0.0)
-        drawer.joint_range = (0.0, 0.15)
+        if drawer.is_prior_guess:
+            drawer.joint_axis = (0.0, -1.0, 0.0)
+        drawer.joint_range = drawer.joint_range or (0.0, 0.15)
         drawer.joint_damping = 2.0
         drawer.size = [0.10, 0.005, 0.06]
         drawer.position = (0.0, -0.105, 0.0)
@@ -433,12 +450,20 @@ def _infer_hierarchies(objects: list[LiftedObject]) -> None:
         lid.parent_id = base.id
         lid.is_static = False
         lid.joint_type = "hinge"
-        lid.joint_axis = (1.0, 0.0, 0.0)
-        lid.joint_range = (0.0, 2.094)
+        if lid.is_prior_guess:
+            lid.joint_axis = (1.0, 0.0, 0.0)
+        lid.joint_range = lid.joint_range or (0.0, 2.094)
         lid.joint_damping = 1.0
         base.is_static = True
         base.joint_type = "fixed"
         base.parent_id = None
+        base_hz = base.size[2] if base.primitive == "box" and len(base.size) > 2 else 0.01
+        lid_hz = lid.size[2] if lid.primitive == "box" and len(lid.size) > 2 else 0.01
+        lid.position = (
+            round(lid.position[0] - base.position[0], 4),
+            round(lid.position[1] - base.position[1], 4),
+            round(max(lid.position[2] - base.position[2], base_hz + lid_hz + 0.001), 4),
+        )
 
 
 def _calibrate_closeup_camera_pnp(
@@ -465,23 +490,27 @@ def _calibrate_closeup_camera_pnp(
     )
     if frame0_rgb is not None and frame0_rgb.shape[:2] == (h, w):
         hsv = cv2.cvtColor(frame0_rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
-        is_bright = (hsv[:, :, 2] > 140.0) & (hsv[:, :, 1] < 22.0)
-        ys_p, xs_p = np.where(is_bright)
-        if len(ys_p) > 2000:
-            y_top = float(np.percentile(ys_p, 2))
-            y_bot = float(np.percentile(ys_p, 98))
-            top_band = xs_p[np.abs(ys_p - y_top) < 15]
-            bot_band = xs_p[np.abs(ys_p - y_bot) < 15]
-            if len(top_band) > 10 and len(bot_band) > 10:
-                img_pts = np.array(
-                    [
-                        [max(float(np.percentile(top_band, 2)), w * 0.06), y_top],
-                        [min(float(np.percentile(top_band, 98)), w * 0.95), y_top],
-                        [min(float(np.percentile(bot_band, 98)), w * 0.99), y_bot],
-                        [max(float(np.percentile(bot_band, 2)), w * 0.01), y_bot],
-                    ],
-                    dtype=np.float64,
-                )
+        is_bright = (hsv[:, :, 2] > 145.0) & (hsv[:, :, 1] < 24.0)
+        num_cc, labels_cc, stats_cc, _ = cv2.connectedComponentsWithStats(is_bright.astype(np.uint8))
+        if num_cc > 1:
+            best_cid = 1 + int(np.argmax(stats_cc[1:, cv2.CC_STAT_AREA]))
+            if int(stats_cc[best_cid, cv2.CC_STAT_AREA]) >= (w * h) // 8:
+                ys_p, xs_p = np.where(labels_cc == best_cid)
+                y_top = float(np.percentile(ys_p, 2))
+                y_bot = float(np.percentile(ys_p, 98))
+                if y_top >= h * 0.08 and (y_bot - y_top) >= h * 0.20:
+                    top_band = xs_p[np.abs(ys_p - y_top) < 15]
+                    bot_band = xs_p[np.abs(ys_p - y_bot) < 15]
+                    if len(top_band) > 10 and len(bot_band) > 10:
+                        img_pts = np.array(
+                            [
+                                [max(float(np.percentile(top_band, 2)), w * 0.06), y_top],
+                                [min(float(np.percentile(top_band, 98)), w * 0.95), y_top],
+                                [min(float(np.percentile(bot_band, 98)), w * 0.99), y_bot],
+                                [max(float(np.percentile(bot_band, 2)), w * 0.01), y_bot],
+                            ],
+                            dtype=np.float64,
+                        )
 
     # A4 landscape dimensions on tabletop plane z=0: 297mm wide x 210mm deep
     obj_pts = np.array(
@@ -606,8 +635,20 @@ def _lift_scene_vlm_fallback(
             p_top = intersect_pixel_with_plane(float(c0[0]), float(ymin), cz_3d, effective_camera)
             p_bot = intersect_pixel_with_plane(float(c0[0]), float(ymax), cz_3d, effective_camera)
 
-            hx = round(float(np.clip(abs(p_right[0] - p_left[0]) / 2.35, 0.018, 0.044)), 4)
+            hx = round(float(np.clip(abs(p_right[0] - p_left[0]) / 2.35, 0.018, 0.036)), 4)
             hy = round(float(np.clip(abs(p_top[1] - p_bot[1]) / 3.20, 0.018, 0.032)), 4)
+
+            # Enforce minimum 9.0 cm horizontal center clearance so close-up objects never spawn overlapping
+            for prev_obj in lifted_objects:
+                if prev_obj.parent_id is not None:
+                    continue
+                dx = cx_3d - prev_obj.position[0]
+                dy = cy_3d - prev_obj.position[1]
+                dist_xy = math.hypot(dx, dy)
+                if dist_xy < 0.090:
+                    push = 0.090 - dist_xy
+                    cx_3d += math.copysign(push, dx if abs(dx) > 1e-4 else 1.0)
+                    cx_3d = float(np.clip(cx_3d, -0.18, 0.18))
 
             primitive: Literal["box", "cylinder", "sphere"] = "cylinder" if is_cyl else "box"
             size = (

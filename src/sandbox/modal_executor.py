@@ -180,32 +180,41 @@ class ModalSandboxRunner:
     # Modal Cloud execution implementations
     # -----------------------------------------------------------------------
 
-    def _create_modal_sandbox(self) -> Any:
+    def _create_modal_sandbox(
+        self,
+        extra_env: dict[str, str] | None = None,
+        extra_pip: tuple[str, ...] = (),
+    ) -> Any:
         import modal
 
         app = modal.App.lookup("worldforge-sandbox", create_if_missing=True)
+        pip_pkgs = [
+            "mujoco>=3.1.0",
+            "gymnasium>=1.0.0",
+            "pydantic>=2.0.0",
+            "numpy>=1.26.0",
+            "pyyaml>=6.0",
+            "stable-baselines3>=2.5.0",
+            "imageio[ffmpeg]>=2.36.0",
+            *extra_pip,
+        ]
         image = (
             modal.Image.debian_slim(python_version="3.12")
             .apt_install("libgl1", "libgl1-mesa-dri", "libegl1", "libegl-mesa0", "libgbm1", "libosmesa6")
-            .pip_install(
-                "mujoco>=3.1.0",
-                "gymnasium>=1.0.0",
-                "pydantic>=2.0.0",
-                "numpy>=1.26.0",
-                "pyyaml>=6.0",
-                "stable-baselines3>=2.5.0",
-                "imageio[ffmpeg]>=2.36.0",
-            )
+            .pip_install(*pip_pkgs)
             .add_local_dir(str(PROJECT_ROOT / "src"), remote_path="/workspace/src")
             .add_local_dir(str(PROJECT_ROOT / "configs"), remote_path="/workspace/configs")
         )
+        sandbox_env = {"MUJOCO_GL": "egl", "PYTHONPATH": "/workspace"}
+        if extra_env:
+            sandbox_env.update(extra_env)
         return modal.Sandbox.create(
             image=image,
             cpu=self.cpu_cores,
             memory=self.memory_gib * 1024,
             app=app,
             workdir="/workspace",
-            env={"MUJOCO_GL": "egl", "PYTHONPATH": "/workspace"},
+            env=sandbox_env,
         )
 
     def _run_validation_cloud(
@@ -256,23 +265,42 @@ class ModalSandboxRunner:
         run_gate5: bool = False,
         **kwargs: Any,
     ) -> RepairResult:
-        # Custom callables (like reward_fn_override or on_repair) cannot be serialized over CLI JSON
-        if kwargs.get("reward_fn_override") is not None or kwargs.get("on_repair") is not None:
+        # Custom callables (like reward_fn_override or on_repair/on_attempt_event) cannot be serialized over CLI JSON
+        if (
+            kwargs.get("reward_fn_override") is not None
+            or kwargs.get("on_repair") is not None
+            or kwargs.get("on_attempt_event") is not None
+        ):
             return self._run_repair_local(scene, max_tries=max_tries, run_gate5=run_gate5, **kwargs)
+
+        use_live_llm = bool(kwargs.get("use_live_llm", False))
+        pricing_tier = str(kwargs.get("pricing_tier", self.cost_tracker.pricing_tier))
+        extra_env: dict[str, str] = {}
+        extra_pip: tuple[str, ...] = ()
+        if use_live_llm:
+            if os.environ.get("BASETEN_API_KEY"):
+                extra_env["BASETEN_API_KEY"] = os.environ["BASETEN_API_KEY"]
+            if os.environ.get("BASETEN_BASE_URL"):
+                extra_env["BASETEN_BASE_URL"] = os.environ["BASETEN_BASE_URL"]
+            extra_pip = ("openai>=1.30.0", "python-dotenv>=1.0.0")
 
         sb = None
         try:
-            sb = self._create_modal_sandbox()
+            sb = self._create_modal_sandbox(extra_env=extra_env or None, extra_pip=extra_pip)
             scene_json = json.dumps(scene.model_dump())
             cmd = (
                 "import json; from src.schema.scene_graph import SceneGraph; "
                 "from src.validation.repair_loop import run_self_healing_loop; "
                 f"sg = SceneGraph.model_validate(json.loads({scene_json!r})); "
-                f"res = run_self_healing_loop(sg, max_tries={int(max_tries)}, run_gate5={bool(run_gate5)!r}); "
+                f"res = run_self_healing_loop(sg, max_tries={int(max_tries)}, "
+                f"use_live_llm={use_live_llm!r}, run_gate5={bool(run_gate5)!r}, pricing_tier={pricing_tier!r}); "
                 "print(json.dumps({'success': res.success, 'attempts': res.attempts, "
                 "'repairs_applied': res.repairs_applied, 'repair_diff': res.repair_diff, "
+                "'repaired_reward_code': res.repaired_reward_code, "
                 "'passed': res.final_report.passed, 'failed_gate': res.final_report.failed_gate, "
-                "'gate_results': res.final_report.gate_results, 'diagnostics': res.final_report.diagnostics}))"
+                "'gate_results': res.final_report.gate_results, 'diagnostics': res.final_report.diagnostics, "
+                "'cost': {'in': res.cost_tracker.total_input_tokens, 'out': res.cost_tracker.total_output_tokens, "
+                "'cpu': res.cost_tracker.total_cpu_core_seconds, 'call_log': res.cost_tracker.call_log}}))"
             )
             proc = sb.exec("python", "-c", cmd)
             proc.wait()
@@ -285,12 +313,31 @@ class ModalSandboxRunner:
                     gate_results={int(k): v for k, v in payload["gate_results"].items()},
                     diagnostics=payload.get("diagnostics", ""),
                 )
+                repaired_code = str(payload.get("repaired_reward_code", ""))
+                repaired_fn = None
+                if repaired_code and "Live Baseten" in " ".join(payload.get("repairs_applied", [])):
+                    try:
+                        from src.validation.repair_loop import _compile_safe_reward_fn
+                        repaired_fn, _ = _compile_safe_reward_fn(repaired_code)
+                    except Exception:
+                        repaired_fn = None
+
+                cloud_cost = CostTracker(pricing_tier=pricing_tier)
+                cost_info = payload.get("cost") or {}
+                cloud_cost.total_input_tokens = int(cost_info.get("in", 0))
+                cloud_cost.total_output_tokens = int(cost_info.get("out", 0))
+                cloud_cost.total_cpu_core_seconds = float(cost_info.get("cpu", 0.0))
+                cloud_cost.call_log = list(cost_info.get("call_log", []))
+
                 return RepairResult(
                     final_report=rep,
                     attempts=int(payload["attempts"]),
                     repairs_applied=list(payload["repairs_applied"]),
+                    cost_tracker=cloud_cost,
                     success=bool(payload["success"]),
                     repair_diff=str(payload.get("repair_diff", "")),
+                    repaired_reward_fn=repaired_fn,
+                    repaired_reward_code=repaired_code,
                 )
             raise RuntimeError(f"Modal repair process exited with code {proc.returncode}")
         except Exception as exc:

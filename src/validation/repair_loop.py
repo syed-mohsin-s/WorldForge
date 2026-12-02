@@ -168,7 +168,7 @@ _FORBIDDEN_NAMES = frozenset({
     "pathlib",
     "socket",
     "ctypes",
-    " builtins",
+    "builtins",
 })
 
 _FORBIDDEN_ATTRS = frozenset({
@@ -213,6 +213,7 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "float": float,
     "int": int,
     "bool": bool,
+    "str": str,
     "dict": dict,
     "list": list,
     "tuple": tuple,
@@ -379,23 +380,31 @@ def _verify_reward_in_scrubbed_subprocess(candidate_code: str) -> None:
         "    signal.setitimer(signal.ITIMER_REAL, 2.5)",
         "code = sys.stdin.read()",
         "tree = ast.parse(code, mode='exec')",
+        "_forb_nodes = (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Delete, ast.With, ast.AsyncWith, ast.AsyncFor, ast.AsyncFunctionDef, ast.ClassDef, ast.Yield, ast.YieldFrom, ast.Await, ast.Try, ast.Raise)",
+        "_forb_names = {'eval', 'exec', 'compile', 'open', '__import__', '__builtins__', '__loader__', '__spec__', 'getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'dir', 'input', 'breakpoint', 'exit', 'quit', 'os', 'sys', 'subprocess', 'shutil', 'pathlib', 'socket', 'ctypes', 'builtins'}",
+        "_forb_attrs = {'format', 'format_map', 'load', 'loads', 'save', 'savez', 'savez_compressed', 'savetxt', 'loadtxt', 'genfromtxt', 'fromregex', 'fromfile', 'tofile', 'memmap', 'DataSource', 'ctypeslib', 'f2py', 'testing', 'distutils', 'lib', 'pickle', 'allow_pickle', 'system', 'popen', 'spawn', 'exec', 'eval'}",
+        "for _n in ast.walk(tree):",
+        "    assert not isinstance(_n, _forb_nodes)",
+        "    if isinstance(_n, ast.Name): assert _n.id not in _forb_names and not _n.id.startswith('__')",
+        "    if isinstance(_n, ast.Attribute): assert not _n.attr.startswith('_') and _n.attr not in _forb_attrs",
         "safe_linalg = types.SimpleNamespace(norm=lambda x, axis=None: float(_np.linalg.norm(_np.asarray(x, dtype=_np.float64), axis=axis)))",
         "safe_np = types.SimpleNamespace(array=lambda x, dtype=_np.float64: _np.asarray(x, dtype=_np.float64), asarray=lambda x, dtype=_np.float64: _np.asarray(x, dtype=_np.float64), clip=_np.clip, linalg=safe_linalg, mean=_np.mean, sum=_np.sum, min=_np.min, max=_np.max, dot=_np.dot, zeros=_np.zeros, ones=_np.ones, tanh=_np.tanh, sqrt=_np.sqrt, exp=_np.exp, abs=_np.abs, minimum=_np.minimum, maximum=_np.maximum, hypot=_np.hypot, isfinite=_np.isfinite, float64=_np.float64, float32=_np.float32, pi=float(math.pi))",
         "safe_math = types.SimpleNamespace(tanh=math.tanh, sqrt=math.sqrt, exp=math.exp, log=math.log, sin=math.sin, cos=math.cos, acos=math.acos, atan2=math.atan2, fabs=math.fabs, hypot=math.hypot, isfinite=math.isfinite, isnan=math.isnan, pi=float(math.pi))",
         "safe_mj = types.SimpleNamespace(mj_name2id=lambda m, t, n: 1, mjtObj=types.SimpleNamespace(mjOBJ_BODY=1, mjOBJ_SITE=6, mjOBJ_JOINT=3, mjOBJ_GEOM=5))",
-        "ns = {'__builtins__': {'abs': abs, 'min': min, 'max': max, 'sum': sum, 'len': len, 'range': range, 'enumerate': enumerate, 'zip': zip, 'float': float, 'int': int, 'bool': bool, 'dict': dict, 'list': list, 'tuple': tuple, 'set': set, 'round': round, 'isinstance': isinstance, 'any': any, 'all': all, 'True': True, 'False': False, 'None': None}, 'math': safe_math, 'np': safe_np, 'mujoco': safe_mj}",
+        "ns = {'__builtins__': {'abs': abs, 'min': min, 'max': max, 'sum': sum, 'len': len, 'range': range, 'enumerate': enumerate, 'zip': zip, 'float': float, 'int': int, 'bool': bool, 'str': str, 'dict': dict, 'list': list, 'tuple': tuple, 'set': set, 'round': round, 'isinstance': isinstance, 'any': any, 'all': all, 'True': True, 'False': False, 'None': None}, 'math': safe_math, 'np': safe_np, 'mujoco': safe_mj}",
         "exec(compile(tree, '<sandbox_subproc>', 'exec'), ns, ns)",
         "fn = ns.get('compute_reward')",
         "assert callable(fn)",
-        "dummy_model = types.SimpleNamespace(jnt_qposadr=_np.zeros(8, dtype=int), jnt_range=_np.tile([-1.0, 1.0], (8, 1)))",
-        "dummy_data = types.SimpleNamespace(xpos=_np.zeros((8, 3)), site_xpos=_np.zeros((8, 3)), mocap_pos=_np.zeros((4, 3)), qpos=_np.zeros(16), qvel=_np.zeros(16), cvel=_np.zeros((8, 6)), ctrl=_np.zeros(8), time=0.0)",
-        "dummy_obj = types.SimpleNamespace(id='obj_0', size=[0.03, 0.03, 0.03], is_static=False)",
-        "dummy_task = types.SimpleNamespace(task_type='pick_and_place', target_object_id='obj_0', goal_pos=[0.1, 0.0, 0.03], stack_order=['obj_0', 'obj_1', 'obj_2'])",
+        "dummy_model = types.SimpleNamespace(jnt_qposadr=_np.zeros(16, dtype=int), jnt_range=_np.tile([-1.0, 1.0], (16, 1)))",
+        "dummy_xpos = _np.array([[0.1 * i, 0.05 * i, 0.03 + 0.01 * i] for i in range(16)], dtype=_np.float64)",
+        "dummy_data = types.SimpleNamespace(xpos=dummy_xpos, site_xpos=dummy_xpos.copy(), mocap_pos=_np.array([[0.0, 0.0, 0.25]] * 4, dtype=_np.float64), qpos=_np.zeros(32), qvel=_np.zeros(32), cvel=_np.zeros((16, 6)), ctrl=_np.zeros(16), time=0.0)",
+        "dummy_obj = types.SimpleNamespace(id='obj_0', primitive='box', size=[0.03, 0.03, 0.03], is_static=False, parent_id=None)",
+        "dummy_task = types.SimpleNamespace(task_type='pick_and_place', manipulated_object_id='obj_0', target_position=[0.1, 0.0, 0.03], target_joint_delta=0.10, stack_order=['obj_0', 'obj_1', 'obj_2'])",
         "dummy_scene = types.SimpleNamespace(objects=[dummy_obj, dummy_obj, dummy_obj], task=dummy_task, table_z=0.0)",
         "try:",
         "    res = fn(dummy_model, dummy_data, dummy_scene)",
         "    assert isinstance(res, tuple) and len(res) == 3",
-        "except (AttributeError, KeyError, IndexError, TypeError):",
+        "except (AttributeError, KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):",
         "    pass",
     ]
     try:
@@ -425,21 +434,56 @@ class _TimeoutRewardWrapper:
 
     * On the POSIX main thread, enforces the deadline via ``signal.SIGALRM`` /
       ``signal.setitimer(signal.ITIMER_REAL, timeout)`` so infinite loops inside
-      ``compute_reward(model, data, scene)`` are immediately interrupted in-place
-      without leaving a runaway background thread.
-    * When invoked from a worker thread (or on Windows where ``SIGALRM`` is
-      unavailable), uses a daemon thread + ``threading.Event`` deadline and
-      latches ``_permanently_timed_out = True`` on the first timeout so subsequent
-      simulation steps return ``(-1.0, False, {"timeout": True})`` immediately.
+      ``compute_reward(model, data, scene)`` are immediately interrupted in-place.
+    * When invoked from a worker thread or on Windows where ``SIGALRM`` is
+      unavailable, reuses a single persistent daemon worker thread per wrapper
+      instance so step-level calls avoid per-step thread-spawn churn while still
+      enforcing the deadline and latching ``_permanently_timed_out = True``.
     """
 
-    __slots__ = ("_fn", "_timeout", "_violation_count", "_permanently_timed_out")
+    __slots__ = (
+        "_fn",
+        "_timeout",
+        "_violation_count",
+        "_permanently_timed_out",
+        "_lock",
+        "_req_q",
+        "_worker_thread",
+    )
 
     def __init__(self, fn: Callable, timeout: float = _REWARD_CALL_TIMEOUT_S) -> None:
+        import queue
+        import threading
+
         self._fn = fn
         self._timeout = timeout
         self._violation_count = 0
         self._permanently_timed_out = False
+        self._lock = threading.Lock()
+        self._req_q: queue.Queue[Any] = queue.Queue(maxsize=1)
+        self._worker_thread: threading.Thread | None = None
+
+    def _ensure_worker(self) -> None:
+        import threading
+
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            return
+
+        def _loop() -> None:
+            while True:
+                item = self._req_q.get()
+                if item is None:
+                    break
+                model, data, scene, done, result_box, error_box = item
+                try:
+                    result_box.append(self._fn(model, data, scene))
+                except BaseException as exc:
+                    error_box.append(exc)
+                finally:
+                    done.set()
+
+        self._worker_thread = threading.Thread(target=_loop, daemon=True)
+        self._worker_thread.start()
 
     def __call__(self, model: Any, data: Any, scene: Any) -> tuple[float, bool, dict[str, Any]]:
         if self._permanently_timed_out:
@@ -476,26 +520,18 @@ class _TimeoutRewardWrapper:
                 _sig.setitimer(_sig.ITIMER_REAL, 0.0)
                 _sig.signal(_sig.SIGALRM, prev_handler)
 
-        result_box: list[tuple[float, bool, dict[str, Any]]] = []
-        error_box: list[BaseException] = []
-        done = _th.Event()
-
-        def _target() -> None:
-            try:
-                result_box.append(self._fn(model, data, scene))
-            except BaseException as exc:
-                error_box.append(exc)
-            finally:
-                done.set()
-
-        worker = _th.Thread(target=_target, daemon=True)
-        worker.start()
-
-        if done.wait(timeout=self._timeout):
-            if error_box:
-                raise error_box[0]
-            return result_box[0]
-        else:
+        with self._lock:
+            if self._permanently_timed_out:
+                return -1.0, False, {"timeout": True}
+            self._ensure_worker()
+            result_box: list[tuple[float, bool, dict[str, Any]]] = []
+            error_box: list[BaseException] = []
+            done = _th.Event()
+            self._req_q.put((model, data, scene, done, result_box, error_box))
+            if done.wait(timeout=self._timeout):
+                if error_box:
+                    raise error_box[0]
+                return result_box[0]
             self._violation_count += 1
             self._permanently_timed_out = True
             logger.warning(
@@ -663,9 +699,12 @@ def _call_live_llm_repair(
                 temperature=0.1,
             )
             raw_reply = resp.choices[0].message.content or ""
+            usage = getattr(resp, "usage", None)
+            in_toks = int(getattr(usage, "prompt_tokens", 0) or 0) or (len(base_prompt.split()) * 2)
+            out_toks = int(getattr(usage, "completion_tokens", 0) or 0) or max(len(raw_reply.split()) * 2, 50)
             cost_tracker.log_api_call(
-                input_tokens=len(base_prompt.split()) * 2,
-                output_tokens=max(len(raw_reply.split()) * 2, 50),
+                input_tokens=in_toks,
+                output_tokens=out_toks,
                 model="meta-models/muse-spark-open-1026",
                 purpose=f"llm_repair_gate_{gate_num}",
             )
@@ -707,15 +746,18 @@ def run_self_healing_loop(
     on_repair: Callable[[int, str, SceneGraph], SceneGraph] | None = None,
     run_gate5: bool = False,
     verbose: bool = False,
+    pricing_tier: str = "standard",
+    on_attempt_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> RepairResult:
     """Run validation with automatic self-healing on failure."""
-    cost_tracker = CostTracker()
+    cost_tracker = CostTracker(pricing_tier=pricing_tier)
     repairs_applied: list[str] = []
     current_scene = copy.deepcopy(scene)
     current_reward_override = reward_fn_override
     faulty_src = _get_faulty_source(reward_fn_override)
     cached_gate_results: dict[int, dict] = {}
     last_failed_gate: int | None = None
+    last_scene_modified = False
 
     result = RepairResult(
         final_report=ValidationReport(passed=False, failed_gate=None),
@@ -740,7 +782,13 @@ def run_self_healing_loop(
         )
 
         start_gate = 1
-        if attempt > 1 and last_failed_gate == 3 and 1 in cached_gate_results and 2 in cached_gate_results:
+        if (
+            attempt > 1
+            and not last_scene_modified
+            and last_failed_gate in (3, 4)
+            and 1 in cached_gate_results
+            and 2 in cached_gate_results
+        ):
             start_gate = 3
 
         report = suite.run_all(
@@ -775,10 +823,21 @@ def run_self_healing_loop(
 
         if on_repair is not None:
             current_scene = on_repair(attempt, diag, current_scene)
+            last_scene_modified = True
             repairs_applied.append(f"Attempt {attempt}: on_repair callback applied for gate {gate}")
+            if on_attempt_event is not None:
+                on_attempt_event({
+                    "attempt": attempt,
+                    "failed_gate": gate,
+                    "diagnostics": diag,
+                    "gate_results": {str(k): v for k, v in report.gate_results.items()},
+                    "repair_diff": result.repair_diff,
+                    "repairs_applied": list(repairs_applied),
+                })
             continue
 
-        if use_live_llm and gate == 3:
+        if use_live_llm and gate in (3, 4):
+            last_scene_modified = False
             compiled_fn, desc, diff_str, clean_code = _call_live_llm_repair(
                 gate, diag, current_scene, cost_tracker, faulty_src
             )
@@ -786,11 +845,21 @@ def run_self_healing_loop(
             result.repaired_reward_code = clean_code
             current_reward_override = compiled_fn
             repairs_applied.append(f"Attempt {attempt}: {desc}")
+            if on_attempt_event is not None:
+                on_attempt_event({
+                    "attempt": attempt,
+                    "failed_gate": gate,
+                    "diagnostics": diag,
+                    "gate_results": {str(k): v for k, v in report.gate_results.items()},
+                    "repair_diff": diff_str,
+                    "repairs_applied": list(repairs_applied),
+                })
             continue
 
         if gate in _DETERMINISTIC_REPAIRS:
             repair_fn = _DETERMINISTIC_REPAIRS[gate]
             current_scene, repair_desc = repair_fn(current_scene, diag)
+            last_scene_modified = gate in (1, 2)
             repairs_applied.append(f"Attempt {attempt}: {repair_desc}")
 
             if gate == 3:
@@ -803,11 +872,52 @@ def run_self_healing_loop(
                     fromfile="generated_reward.py (Attempt 1: Faulty Override)",
                     tofile="generated_reward.py (Attempt 2: Restored Dense Reward)",
                 )
+            if on_attempt_event is not None:
+                on_attempt_event({
+                    "attempt": attempt,
+                    "failed_gate": gate,
+                    "diagnostics": diag,
+                    "gate_results": {str(k): v for k, v in report.gate_results.items()},
+                    "repair_diff": result.repair_diff,
+                    "repairs_applied": list(repairs_applied),
+                })
+            continue
+
+        if gate == 4 and current_reward_override is not None:
+            last_scene_modified = False
+            current_reward_override = None
+            default_src = _get_default_reward_source()
+            result.repaired_reward_code = default_src
+            result.repair_diff = _build_unified_diff(
+                faulty_src,
+                default_src,
+                fromfile="generated_reward.py (Attempt 1: Faulty Override)",
+                tofile="generated_reward.py (Attempt 2: Restored Dense Reward)",
+            )
+            repairs_applied.append(f"Attempt {attempt}: Restored verified dense reward for gate 4")
+            if on_attempt_event is not None:
+                on_attempt_event({
+                    "attempt": attempt,
+                    "failed_gate": gate,
+                    "diagnostics": diag,
+                    "gate_results": {str(k): v for k, v in report.gate_results.items()},
+                    "repair_diff": result.repair_diff,
+                    "repairs_applied": list(repairs_applied),
+                })
             continue
 
         repairs_applied.append(
             f"Attempt {attempt}: No repair available for gate {gate}"
         )
+        if on_attempt_event is not None:
+            on_attempt_event({
+                "attempt": attempt,
+                "failed_gate": gate,
+                "diagnostics": diag,
+                "gate_results": {str(k): v for k, v in report.gate_results.items()},
+                "repair_diff": result.repair_diff,
+                "repairs_applied": list(repairs_applied),
+            })
         break
 
     result.repairs_applied = repairs_applied

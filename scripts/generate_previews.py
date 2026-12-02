@@ -25,6 +25,19 @@ from src.validation.ppo_runner import (
 )
 
 
+REQUIRED_PREVIEW_FILES = (
+    "frame0_masks.png",
+    "diff_overlay.png",
+    "oracle_rollout.mp4",
+    "rollout.mp4",
+)
+
+
+def has_all_preview_assets(out_dir: Path) -> bool:
+    """Return True if all required preview artifacts including rollout.mp4 exist and are non-empty."""
+    return all((out_dir / fname).is_file() and (out_dir / fname).stat().st_size > 0 for fname in REQUIRED_PREVIEW_FILES)
+
+
 def generate_scene_previews(scene_id: str, scenes_dir: Path, outputs_root: Path):
     clean_id = scene_id.replace(".json", "")
     scene_file = scenes_dir / f"{clean_id}.json"
@@ -48,7 +61,7 @@ def generate_scene_previews(scene_id: str, scenes_dir: Path, outputs_root: Path)
     ref_env = WorldForgeEnv(sg, render_mode="rgb_array")
     tracking_result, _ = tracker.segment_from_sim_env(ref_env, num_frames=10, execute_oracle=False)
     ref_env.reset(seed=42)
-    frame0_rgb = ref_env.render_camera()
+    frame0_rgb = ref_env.render_camera(hide_robot=True)
     ref_env.close()
 
     mask_composite = frame0_rgb.copy()
@@ -99,6 +112,10 @@ def generate_scene_previews(scene_id: str, scenes_dir: Path, outputs_root: Path)
     rollout_path = out_dir / "rollout.mp4"
     record_residual_rollout(sg, str(rollout_path), max_steps=150, fps=30)
     print(f"  [x] Saved {rollout_path}")
+
+    if not has_all_preview_assets(out_dir):
+        missing = [f for f in REQUIRED_PREVIEW_FILES if not (out_dir / f).is_file()]
+        raise RuntimeError(f"Preview generation incomplete for {clean_id}; missing: {missing}")
 
 
 def record_residual_rollout(

@@ -88,10 +88,13 @@ def _extract_ground_truth_masks(scene: SceneGraph) -> tuple[dict[str, np.ndarray
     w, h = scene.camera.resolution
     env = WorldForgeEnv(scene, render_mode="rgb_array")
     env.reset(seed=42)
-    rgb = env.render_camera()
+    rgb = env.render_camera(hide_robot=True)
+    vopt = mujoco.MjvOption()
+    vopt.geomgroup[2] = 0
+    vopt.sitegroup[:] = 0
     renderer = mujoco.Renderer(env.model, height=h, width=w)
     renderer.enable_segmentation_rendering()
-    renderer.update_scene(env.data, camera="render_cam")
+    renderer.update_scene(env.data, camera="render_cam", scene_option=vopt)
     seg = renderer.render()[:, :, 0]
     masks = {}
     for obj in scene.objects:
