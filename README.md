@@ -14,10 +14,10 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/image.png" alt="WorldForge Studio 2.0 Live Cockpit" width="100%">
+  <img src="docs/assets/image.png" alt="WorldForge 3D Workbench with 7-DoF Franka Emika Panda Arm" width="100%">
 </p>
 <p align="center">
-  <em><b>Figure 1: WorldForge Studio 2.0 Live Cockpit</b> — Interactive Three.js WebGL PBR stage with 7-DoF Franka Emika Panda kinematics, 8-Stage Autonomous Pipeline execution with live SSE streaming, real-time MuJoCo 3.17 Cartesian IK controls, and direct Gymnasium package export.</em>
+  <em><b>Figure 1: WorldForge 3D Workbench</b> — Interactive Three.js optical breadboard stage rendering the articulated 7-DoF Franka Emika Panda arm via real-time MuJoCo 3.17 Jacobian DLS IK, 4-DoF Cartesian stepping, and multi-channel shaped reward telemetry.</em>
 </p>
 
 ---
@@ -51,10 +51,10 @@ Uncalibrated Video / Prompt  ──►  WorldForge Studio  ──►  Deployable
 ## 8-Stage Autonomous Pipeline Architecture
 
 <p align="center">
-  <img src="docs/assets/studio_walkthrough.png" alt="WorldForge Studio Pipeline Walkthrough" width="90%">
+  <img src="docs/assets/studio_walkthrough.png" alt="WorldForge 8-Stage Pipeline Studio" width="90%">
 </p>
 <p align="center">
-  <em><b>Figure 2: Autonomous Pipeline Walkthrough</b> — End-to-end video ingestion, SAM 3.1 multiplexed tracking, 3D metric lifting with A4 solvePnP calibration, Muse Spark CoM stability reasoning, and self-healing validation gates.</em>
+  <em><b>Figure 2: 8-Stage Autonomous Pipeline Studio</b> — Live SAM 3.1 segmentation, Muse Spark spatial reasoning trace, Franka Panda Residual PPO physics rollout, 5-Gate validation checklist, and Stage 8 Render + Diff IoU refinement.</em>
 </p>
 
 ```
@@ -108,7 +108,7 @@ WorldForge renders the synthesized MuJoCo environment offscreen from the calibra
 
 | Golden Scene 1: Pick & Place | Golden Scene 2: Push Obstacle | Golden Scene 3: Articulated Drawer |
 |:---:|:---:|:---:|
-| <img src="outputs/scene1_pick_place/diff_overlay.png" width="300" alt="Scene 1 Diff Overlay"> | <img src="outputs/scene2_push_obstacle/diff_overlay.png" width="300" alt="Scene 2 Diff Overlay"> | <img src="outputs/scene3_articulated_drawer/diff_overlay.png" width="300" alt="Scene 3 Diff Overlay"> |
+| <img src="docs/assets/scene1_diff_overlay.png" width="300" alt="Scene 1 Diff Overlay"> | <img src="docs/assets/scene2_diff_overlay.png" width="300" alt="Scene 2 Diff Overlay"> | <img src="docs/assets/scene3_diff_overlay.png" width="300" alt="Scene 3 Diff Overlay"> |
 | **Mask IoU: 100.0%** *(Arm-Excluded Golden Ref)* | **Mask IoU: 100.0%** *(Arm-Excluded Golden Ref)* | **Mask IoU: 100.0%** *(Arm-Excluded Golden Ref)* |
 
 ---
